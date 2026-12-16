@@ -12,6 +12,9 @@ Admin/HR/Core Committee (hard denylist, even if misconfigured).
 from __future__ import annotations
 
 import calendar
+import csv
+import io
+import math
 import logging
 import re
 from datetime import date, datetime, timezone
@@ -142,6 +145,116 @@ def format_interest_analytics(
                 f"• {member.get('user_name') or member['user_id']} — {picked}"
             )
     return "\n".join(lines)
+
+
+# -- member directory (compact table, Committee analytics) -------------------
+
+INTEREST_CODES = {
+    "app dev": "App", "web dev": "Web", "ai/ml": "AI/ML",
+    "design": "Design", "ui/ux": "UI/UX",
+    "competitive programming": "CP", "robotics": "Robot",
+    "game dev": "Game", "cybersecurity": "Cyber",
+    "data science": "Data",
+}
+ROLE_CODES = {
+    "core committee": "Core", "committee": "Comm", "admin": "Admin",
+    "administrator": "Admin", "hr": "HR", "support": "Support",
+    "event management": "Event", "members": "Member",
+    "culture & content": "Culture", "media & communication": "Media",
+    "public relations": "PR",
+    "student development & innovation unit": "SDIU",
+    "photography": "Photo", "graphics": "GFX", "alu devs": "Alu",
+}
+DIRECTORY_PAGE_SIZE = 25
+
+
+def _truncate(text: str, width: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
+
+
+def directory_row(name: str, roles: Sequence[str],
+                  interests: Sequence[str]) -> Dict[str, Any]:
+    role_text = ",".join(
+        ROLE_CODES.get(_norm(r), _truncate(r, 10))
+        for r in roles if _norm(r) != "@everyone") or "Member"
+    interest_text = ",".join(
+        INTEREST_CODES.get(_norm(i), _truncate(i, 8)) for i in interests) or "-"
+    return {"name": name, "roles": list(roles),
+            "interests": list(interests),
+            "role_text": role_text, "interest_text": interest_text}
+
+
+def filter_directory(rows: Sequence[Dict[str, Any]],
+                     query: str = "") -> List[Dict[str, Any]]:
+    """Filter by interest, team/committee role, or name substring.
+    'committee' matches Committee/Core; any other query matches interest
+    (exact, case-insensitive), role, or name containing it."""
+    q = _norm(query)
+    ordered = sorted(rows, key=lambda r: _norm(r["name"]))
+    if not q:
+        return ordered
+    result = []
+    for row in ordered:
+        roles = {_norm(r) for r in row["roles"]}
+        interests = {_norm(i) for i in row["interests"]}
+        if q == "committee" and roles & {"committee", "core committee"}:
+            result.append(row)
+        elif q in interests or q in roles or q in _norm(row["name"]):
+            result.append(row)
+        elif any(q in _norm(i) for i in row["interests"]):
+            result.append(row)
+    return result
+
+
+def format_directory_page(rows: Sequence[Dict[str, Any]], page: int = 1,
+                          per_page: int = DIRECTORY_PAGE_SIZE,
+                          query: str = "") -> Tuple[str, int, int]:
+    """(code-block text, page, total_pages); page clamped to bounds."""
+    total_pages = max(1, math.ceil(len(rows) / per_page))
+    page = min(max(1, int(page or 1)), total_pages)
+    chunk = rows[(page - 1) * per_page: page * per_page]
+    title = f"👥 Members ({len(rows)})"
+    if query:
+        title += f" — filter: {query}"
+    title += f" · page {page}/{total_pages}"
+    lines = [title, "```",
+             f"{'Name':<20} {'Roles':<22} Interests",
+             f"{'-' * 20} {'-' * 22} {'-' * 24}"]
+    for row in chunk:
+        lines.append(
+            f"{_truncate(row['name'], 20):<20} "
+            f"{_truncate(row['role_text'], 22):<22} "
+            f"{_truncate(row['interest_text'], 30)}")
+    if not chunk:
+        lines.append("(no members match)")
+    lines.append("```")
+    lines.append("Filter: `!members AI/ML` · `!members committee` · "
+                 "`!members <name>` · page: `!members 2` · "
+                 "export: `!members_csv`")
+    return "\n".join(lines), page, total_pages
+
+
+def directory_csv(rows: Sequence[Dict[str, Any]]) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["name", "roles", "interests"])
+    for row in rows:
+        writer.writerow([row["name"], "; ".join(row["roles"]),
+                         "; ".join(row["interests"])])
+    return out.getvalue()
+
+
+def parse_directory_args(text: str) -> Tuple[str, int]:
+    """'AI/ML 2' -> ('AI/ML', 2); '2' -> ('', 2); 'committee' -> (..., 1)."""
+    parts = str(text or "").strip().rsplit(None, 1)
+    if parts and parts[-1].isdigit():
+        query = parts[0] if len(parts) > 1 else ""
+        # A bare number is a page only when it is the whole input or the
+        # preceding text is a known-style filter; keep simple: last
+        # numeric token is always the page.
+        return query.strip(), max(1, int(parts[-1]))
+    return str(text or "").strip(), 1
 
 
 class BirthdayModal(ui.Modal, title="Set your birthday 🎂"):
@@ -291,6 +404,49 @@ class LegacyOnboardingPanelView(ui.View):
         self.add_item(InterestSelect(cog))
         self.add_item(TeamRoleSelect(cog))
         self.add_item(BirthdayButton(cog))
+
+
+class DirectoryView(ui.View):
+    """Prev/next pagination for !members (requester-only, gated)."""
+
+    def __init__(self, cog: "OnboardingCog", rows, query: str,
+                 page: int, requester_id: int):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.rows = list(rows)
+        self.query = query
+        self.page = page
+        self.requester_id = requester_id
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        total = max(1, math.ceil(len(self.rows) / DIRECTORY_PAGE_SIZE))
+        self.prev_btn.disabled = self.page <= 1
+        self.next_btn.disabled = self.page >= total
+
+    async def _turn(self, interaction, delta: int):
+        if interaction.user.id != self.requester_id or \
+                not self.cog.can_view_analytics(interaction.user):
+            await interaction.response.send_message(
+                "⛔ Member directory is for Committee/Core/Admin.",
+                ephemeral=True)
+            return
+        text, self.page, _ = format_directory_page(
+            self.rows, self.page + delta, query=self.query)
+        self._sync_buttons()
+        await interaction.response.edit_message(content=text, view=self)
+
+    @ui.button(label="◀ Prev", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:members_prev")
+    async def prev_btn(self, interaction: discord.Interaction,
+                       button: ui.Button):
+        await self._turn(interaction, -1)
+
+    @ui.button(label="Next ▶", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:members_next")
+    async def next_btn(self, interaction: discord.Interaction,
+                       button: ui.Button):
+        await self._turn(interaction, 1)
 
 
 class OnboardingCog(commands.Cog, name="Onboarding"):
@@ -620,6 +776,31 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
             )
         return embed
 
+    # -- member directory ----------------------------------------------------
+
+    async def directory_rows(self, guild) -> List[Dict[str, Any]]:
+        interests_map = await self.db.get_all_member_interests(guild.id)
+        rows = []
+        for member in getattr(guild, "members", []) or []:
+            if getattr(member, "bot", False):
+                continue
+            roles = [r.name for r in getattr(member, "roles", []) or []
+                     if getattr(r, "name", "") not in ("@everyone", "")]
+            rows.append(directory_row(
+                getattr(member, "display_name", str(member.id)),
+                roles, interests_map.get(member.id, [])))
+        return sorted(rows, key=lambda r: _norm(r["name"]))
+
+    async def members_text(self, member, guild, query: str = "",
+                           page: int = 1):
+        """(ok, text, rows, page) — Committee/Core/Admin gated."""
+        if not self.can_view_analytics(member):
+            return False, ("⛔ Member directory is for "
+                           "Committee/Core/Admin."), [], 1
+        rows = filter_directory(await self.directory_rows(guild), query)
+        text, page, _total = format_directory_page(rows, page, query=query)
+        return True, text, rows, page
+
     # -- celebrations ------------------------------------------------------------
 
     def _today_local(self) -> date:
@@ -856,6 +1037,40 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
         await interaction.response.send_message(
             embed=await self.build_whois_embed(target), ephemeral=True
         )
+
+    @commands.command(name="members", aliases=["directory"])
+    async def members_cmd(self, ctx: commands.Context, *, text: str = ""):
+        """Compact member table (Committee): !members [filter] [page]
+        e.g. !members AI/ML · !members committee · !members raad · !members 2"""
+        if not ctx.guild:
+            await ctx.send("Use this inside the server.")
+            return
+        query, page = parse_directory_args(text)
+        ok, message, rows, page = await self.members_text(
+            ctx.author, ctx.guild, query, page)
+        if not ok:
+            await ctx.send(message)
+            return
+        view = DirectoryView(self, rows, query, page, ctx.author.id)
+        await ctx.send(message, view=view)
+
+    @commands.command(name="members_csv")
+    async def members_csv_cmd(self, ctx: commands.Context, *, text: str = ""):
+        """Export member directory CSV (Committee): !members_csv [filter]"""
+        if not ctx.guild:
+            await ctx.send("Use this inside the server.")
+            return
+        if not self.can_view_analytics(ctx.author):
+            await ctx.send("⛔ Member directory is for Committee/Core/Admin.")
+            return
+        query, _page = parse_directory_args(text)
+        rows = filter_directory(await self.directory_rows(ctx.guild), query)
+        await ctx.send(
+            f"👥 Member directory ({len(rows)} members"
+            + (f", filter: {query}" if query else "") + ")",
+            file=discord.File(
+                io.BytesIO(directory_csv(rows).encode("utf-8")),
+                filename="clubhub-members.csv"))
 
     @commands.command(name="birthday")
     async def birthday_cmd(self, ctx: commands.Context, value: str = "") -> None:

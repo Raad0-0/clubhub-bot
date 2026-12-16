@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 from typing import Optional
 import discord
@@ -130,6 +131,54 @@ class ClubHubBot(commands.Bot):
             self.add_view(SatisfactionView(support_cog))  # type: ignore
 
         logger.info("Persistent views successfully registered.")
+
+    async def on_command_error(self, ctx, error) -> None:
+        """Never fail silently: unknown commands and bad arguments get a
+        reply with usage/suggestion (live-test bug: !poll / !budget_expense
+        vanished without a word)."""
+        if isinstance(error, commands.CommandInvokeError):
+            error = error.original
+        prefix = self.config.community.prefix
+        try:
+            if isinstance(error, commands.CommandNotFound):
+                invoked = (ctx.invoked_with or "").lower()
+                names = sorted({
+                    name for cmd in self.walk_commands()
+                    for name in [cmd.qualified_name, *cmd.aliases]})
+                close = difflib.get_close_matches(invoked, names, n=3,
+                                                  cutoff=0.5)
+                hint = ""
+                if close:
+                    hint = " Did you mean " + ", ".join(
+                        f"`{prefix}{name}`" for name in close) + "?"
+                await ctx.send(
+                    f"⚠️ Unknown command `{prefix}{invoked}`.{hint} "
+                    f"Try `{prefix}help`.")
+            elif isinstance(error, (commands.MissingRequiredArgument,
+                                    commands.BadArgument,
+                                    commands.TooManyArguments)):
+                cmd = ctx.command
+                usage = ""
+                if cmd is not None:
+                    usage = f" Usage: `{prefix}{cmd.qualified_name} " \
+                            f"{cmd.signature}`".rstrip()
+                    help_text = (cmd.help or "").strip().splitlines()
+                    if help_text:
+                        usage += f"\n{help_text[0]}"
+                await ctx.send(f"⚠️ {error}.{usage}")
+            elif isinstance(error, commands.CheckFailure):
+                await ctx.send("⛔ You don't have permission for that command.")
+            elif isinstance(error, commands.CommandOnCooldown):
+                await ctx.send(
+                    f"⏳ Slow down — try again in {error.retry_after:.0f}s.")
+            else:
+                logger.exception("Command error in %s", ctx.command,
+                                 exc_info=error)
+                await ctx.send(
+                    "⚠️ Something went wrong running that command — "
+                    "it has been logged.")
+        except Exception:
+            logger.exception("Failed to report command error")
 
     async def on_ready(self) -> None:
         """Event fired when bot is fully logged in and ready."""

@@ -174,6 +174,56 @@ def split_options(text: str) -> List[str]:
     return seen[:25]
 
 
+def parse_poll_text(text: str):
+    """Accept both documented forms:
+    'Question? ; A | B ; 2026-12-25 18:00' and 'Question? | A | B'.
+    Returns (question, options, closes_text) or None if unusable."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if ";" in raw:
+        parts = [part.strip() for part in raw.split(";")]
+        if len(parts) < 2 or not parts[0]:
+            return None
+        options = split_options(parts[1])
+        if len(options) < 2:
+            return None
+        return parts[0], options, parts[2] if len(parts) > 2 else ""
+    if "|" in raw:
+        parts = [part.strip() for part in raw.split("|") if part.strip()]
+        if len(parts) < 3:
+            return None
+        options = split_options(" | ".join(parts[1:]))
+        if len(options) < 2:
+            return None
+        return parts[0], options, ""
+    return None
+
+
+def parse_budget_text(text: str, categories: Sequence[str]):
+    """Accept '1 Other TEST entry', '1 ; Other ; TEST entry' and
+    multi-word categories ('500 Student Development snacks').
+    Returns (amount, category, note) or None."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if ";" in raw:
+        parts = [part.strip() for part in raw.split(";")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            return None
+        return parts[0], parts[1], "; ".join(parts[2:]).strip()
+    tokens = raw.split()
+    if len(tokens) < 2:
+        return None
+    amount, rest = tokens[0], tokens[1:]
+    # Longest configured category that prefixes the rest wins.
+    for category in sorted(categories, key=len, reverse=True):
+        words = category.split()
+        if [w.lower() for w in rest[:len(words)]] == [w.lower() for w in words]:
+            return amount, category, " ".join(rest[len(words):]).strip()
+    return amount, rest[0], " ".join(rest[1:]).strip()
+
+
 # -- modals -------------------------------------------------------------------
 
 class MeetingEndModal(ui.Modal, title="End meeting — minutes"):
@@ -1317,29 +1367,34 @@ class OperationsCog(commands.Cog, name="Operations"):
         await self._reply(ctx, await self.set_task_status(
             ctx.guild, ctx.author, task_id, status.lower()))
 
-    @commands.command(name="poll_create")
+    @commands.command(name="poll_create", aliases=["poll"])
     async def poll_create_cmd(self, ctx, *, text: str = ""):
-        """!poll_create Question? ; Option A | Option B ; 2026-12-25 18:00"""
-        parts = [p.strip() for p in text.split(";")]
-        if len(parts) < 2:
-            await ctx.send("Usage: `!poll_create Question? ; A | B | C`")
+        """!poll_create Question? ; Option A | Option B ; 2026-12-25 18:00
+        (alias: !poll Question? | Option A | Option B)"""
+        parsed = parse_poll_text(text)
+        if parsed is None:
+            await ctx.send(
+                "Usage: `!poll_create Question? ; A | B | C` or "
+                "`!poll Question? | A | B`")
             return
+        question, options, closes_text = parsed
         await self._reply(ctx, await self.create_poll(
-            ctx.guild, ctx.author, parts[0], split_options(parts[1]),
-            closes_text=parts[2] if len(parts) > 2 else "",
-            channel=ctx.channel))
+            ctx.guild, ctx.author, question, options,
+            closes_text=closes_text, channel=ctx.channel))
 
-    @commands.command(name="election_create")
+    @commands.command(name="election_create", aliases=["election"])
     async def election_create_cmd(self, ctx, *, text: str = ""):
         """!election_create President? ; Alice | Bob ; 2026-12-25 18:00"""
-        parts = [p.strip() for p in text.split(";")]
-        if len(parts) < 2:
-            await ctx.send("Usage: `!election_create Question? ; A | B`")
+        parsed = parse_poll_text(text)
+        if parsed is None:
+            await ctx.send(
+                "Usage: `!election_create Question? ; A | B` or "
+                "`!election President? | Alice | Bob`")
             return
+        question, options, closes_text = parsed
         await self._reply(ctx, await self.create_poll(
-            ctx.guild, ctx.author, parts[0], split_options(parts[1]),
-            kind="election",
-            closes_text=parts[2] if len(parts) > 2 else "",
+            ctx.guild, ctx.author, question, options,
+            kind="election", closes_text=closes_text,
             channel=ctx.channel))
 
     @commands.command(name="poll_results")
@@ -1394,11 +1449,45 @@ class OperationsCog(commands.Cog, name="Operations"):
         await interaction.response.send_modal(AnnouncementModal(self))
 
     @commands.command(name="budget_add")
-    async def budget_add_cmd(self, ctx, kind: str, amount: str,
-                             category: str, *, note: str = ""):
-        """!budget_add expense 1250 Food team lunch"""
+    async def budget_add_cmd(self, ctx, kind: str = "", *, text: str = ""):
+        """!budget_add expense 1250 Food team lunch
+        (also: !budget_expense 1250 Food team lunch)"""
+        parsed = parse_budget_text(text, self.cfg.budget_categories)
+        if kind.lower() not in ("income", "expense") or parsed is None:
+            await ctx.send(
+                "Usage: `!budget_add expense 1250 Food team lunch` or "
+                "`!budget_expense 1250 Food team lunch`. Categories: "
+                + ", ".join(self.cfg.budget_categories))
+            return
+        amount, category, note = parsed
         await self._reply(ctx, await self.add_budget(
             ctx.guild, ctx.author, kind.lower(), amount, category, note))
+
+    @commands.command(name="budget_expense")
+    async def budget_expense_cmd(self, ctx, *, text: str = ""):
+        """!budget_expense 1250 Food team lunch (or 1250 ; Food ; lunch)"""
+        parsed = parse_budget_text(text, self.cfg.budget_categories)
+        if parsed is None:
+            await ctx.send(
+                "Usage: `!budget_expense 1250 Food team lunch`. "
+                "Categories: " + ", ".join(self.cfg.budget_categories))
+            return
+        amount, category, note = parsed
+        await self._reply(ctx, await self.add_budget(
+            ctx.guild, ctx.author, "expense", amount, category, note))
+
+    @commands.command(name="budget_income")
+    async def budget_income_cmd(self, ctx, *, text: str = ""):
+        """!budget_income 5000 Sponsorship sponsor name"""
+        parsed = parse_budget_text(text, self.cfg.budget_categories)
+        if parsed is None:
+            await ctx.send(
+                "Usage: `!budget_income 5000 Sponsorship sponsor name`. "
+                "Categories: " + ", ".join(self.cfg.budget_categories))
+            return
+        amount, category, note = parsed
+        await self._reply(ctx, await self.add_budget(
+            ctx.guild, ctx.author, "income", amount, category, note))
 
     @commands.command(name="budget")
     async def budget_cmd(self, ctx, month: str = ""):

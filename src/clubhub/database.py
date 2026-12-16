@@ -699,7 +699,7 @@ class DatabaseManager:
         """Fetch a ticket record by its ticket_id."""
         assert self._connection is not None
         async with self._connection.cursor() as cursor:
-            await cursor.execute("SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,))
+            await cursor.execute("SELECT * FROM tickets WHERE ticket_id = ? COLLATE NOCASE", (ticket_id,))
             row = await cursor.fetchone()
             if row:
                 return dict(row)
@@ -1669,6 +1669,22 @@ class DatabaseManager:
             )
             return [r[0] for r in await cursor.fetchall()]
 
+    async def get_all_member_interests(
+        self, guild_id: int
+    ) -> Dict[int, List[str]]:
+        """user_id -> interests, for the compact member directory."""
+        assert self._connection is not None
+        async with self._connection.cursor() as cursor:
+            await cursor.execute(
+                "SELECT user_id, interest FROM member_interests"
+                " WHERE guild_id = ? ORDER BY interest",
+                (guild_id,),
+            )
+            result: Dict[int, List[str]] = {}
+            for user_id, interest in await cursor.fetchall():
+                result.setdefault(int(user_id), []).append(interest)
+            return result
+
     async def get_interest_counts(self, guild_id: int) -> Dict[str, int]:
         """interest -> member count, for committee event planning."""
         assert self._connection is not None
@@ -2269,7 +2285,7 @@ class DatabaseManager:
 
     async def get_transcript(self, ticket_id):
         return await self._ops_one(
-            "SELECT * FROM ticket_transcripts WHERE ticket_id=?",
+            "SELECT * FROM ticket_transcripts WHERE ticket_id=? COLLATE NOCASE",
             (ticket_id,))
 
     async def mark_transcript_posted(self, ticket_id, channel_id, message_id):
@@ -2312,7 +2328,7 @@ class DatabaseManager:
 
     async def get_rating(self, ticket_id):
         return await self._ops_one(
-            "SELECT * FROM ticket_ratings WHERE ticket_id=?", (ticket_id,))
+            "SELECT * FROM ticket_ratings WHERE ticket_id=? COLLATE NOCASE", (ticket_id,))
 
     async def upsert_rating(self, ticket_id, rating=None, comment=None):
         now = self._now()
@@ -2320,7 +2336,7 @@ class DatabaseManager:
             "UPDATE ticket_ratings SET"
             " rating=COALESCE(?,rating), comment=COALESCE(?,comment),"
             " created_at=COALESCE(created_at,?), updated_at=?"
-            " WHERE ticket_id=?",
+            " WHERE ticket_id=? COLLATE NOCASE",
             (rating, comment, now, now, ticket_id))
 
     async def list_ratings(self, guild_id, limit=200):

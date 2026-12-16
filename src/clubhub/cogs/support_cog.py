@@ -294,9 +294,9 @@ def _ticket_id_from_interaction(interaction: discord.Interaction) -> Optional[st
                      getattr(embed, "description", "") or ""):
             match = _TICKET_ID_RE.search(text)
             if match:
-                return match.group(0).lower()
+                return match.group(0)
     match = _TICKET_ID_RE.search(getattr(message, "content", "") or "")
-    return match.group(0).lower() if match else None
+    return match.group(0) if match else None
 
 
 class SatisfactionCommentModal(ui.Modal, title="Ticket feedback"):
@@ -579,7 +579,7 @@ class SupportCog(commands.Cog, name="Support"):
 
     async def export_transcript(self, member, guild, ticket_id: str
                                 ) -> Tuple[bool, str, Optional[discord.File]]:
-        ticket_id = ticket_id.strip().lower()
+        ticket_id = ticket_id.strip()
         ticket = await self.db.get_ticket(ticket_id)
         row = await self.db.get_transcript(ticket_id)
         if ticket is None or row is None or ticket["guild_id"] != guild.id:
@@ -644,7 +644,7 @@ class SupportCog(commands.Cog, name="Support"):
                 days=self.cfg.satisfaction_window_days):
             return False, (f"The {self.cfg.satisfaction_window_days}-day "
                            "rating window has closed.")
-        await self.db.upsert_rating(ticket_id, rating=rating, comment=comment)
+        await self.db.upsert_rating(row["ticket_id"], rating=rating, comment=comment)
         return True, "Thanks for the feedback!"
 
     async def satisfaction_text(self, member, guild) -> Tuple[bool, str]:

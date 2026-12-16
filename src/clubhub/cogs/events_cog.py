@@ -591,8 +591,10 @@ class DraftPublishView(ui.View):
             button.disabled = True
             button.label = "Published ✅"
             await interaction.response.edit_message(view=self)
+            warning = result.get("native_warning")
             await interaction.followup.send(
-                f"🎉 **Event #{self.event_id} has been published to {result['channel_mention']}!**",
+                f"🎉 **Event #{self.event_id} has been published to {result['channel_mention']}!**"
+                + (f"\n⚠️ {warning}" if warning else ""),
                 ephemeral=True,
             )
         else:
@@ -655,10 +657,45 @@ def parse_and_validate_calendar_event(
 class EventDetailManageView(ui.View):
     """Interactive controls for concluding, deleting, or cancelling an event."""
 
-    def __init__(self, cog: EventsCog, event_id: int):
+    def __init__(self, cog: EventsCog, event_id: int,
+                 checkin_open: bool = False):
         super().__init__(timeout=300)
         self.cog = cog
         self.event_id = event_id
+        if checkin_open:
+            self.open_checkin_btn.disabled = True
+            self.open_checkin_btn.label = "Check-In Open ✅"
+
+    @ui.button(
+        label="Open Check-In",
+        style=discord.ButtonStyle.success,
+        emoji="🎟️",
+        custom_id="clubhub:btn_open_checkin",
+    )
+    async def open_checkin_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        if not self.cog.is_user_organizer(interaction.user):
+            await interaction.response.send_message(
+                "⛔ Only Administrators and Event Management may open check-in.", ephemeral=True
+            )
+            return
+        assert interaction.guild is not None
+        result = await self.cog.open_checkin(interaction.guild, self.event_id)
+        if result["success"]:
+            button.disabled = True
+            button.label = "Check-In Open ✅"
+            await interaction.response.edit_message(view=self)
+            code_text = (
+                f" Code word: **{result['code']}** — announce it at the venue; "
+                f"members use **Code Check-In** or `!event checkin {self.event_id} <code>`."
+                if result.get("code") else ""
+            )
+            await interaction.followup.send(
+                f"🎟️ Check-in open for event #{self.event_id}. Members can tap "
+                f"**Check In** on the event card.{code_text}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(f"⚠️ {result['error']}", ephemeral=True)
 
     @ui.button(
         label="Conclude (Keep Record)",
@@ -820,7 +857,7 @@ class EventSelectDropdown(ui.Select):
             return
 
         embed = await self.cog.build_event_detail_embed(event)
-        view = EventDetailManageView(self.cog, event_id)
+        view = EventDetailManageView(self.cog, event_id, checkin_open=bool(event.get("checkin_opened_at")) and not event.get("checkin_closed_at"))
         await interaction.response.send_message(
             f"🛠️ **Managing Event #{event_id}** — Choose an action below:",
             embed=embed,
@@ -1235,12 +1272,13 @@ class EventsCog(commands.Cog, name="Events"):
             "### 🛠️ Organizer Command Reference",
             "• **`!event create`** / **`!event_create`** — Open calendar popup form or draft via syntax",
             "• **`!event publish <id>`** / **`!event_publish <id>`** — Broadcast draft to `#events` with live RSVP buttons",
-            "• **`!event conclude <id>`** / **`!event_conclude <id>`** — Mark event over (keeps record in `#events`, closes RSVPs)",
-            "• **`!event delete <id>`** / **`!event_delete <id>`** — Remove/delete event message completely from `#events`",
-            "• **`!event manage [id]`** / **`!event_manage [id]`** — Open interactive event management dashboard",
+            "• **`!event conclude <id>`** / **`!event_conclude <id>`** — Mark event over, closes RSVPs",
+            "• **`!event delete <id>`** / **`!event_delete <id>`** — Delete event message from `#events`",
+            "• **`!event manage [id]`** / **`!event_manage [id]`** — Management dashboard (Open Check-In here)",
             "• **`!event cancel <id>`** / **`!event_cancel <id>`** — Cancel event with cancellation badge",
             "• **`!event summary <id>`** — RSVP, check-in attendance, no-shows & feedback",
-            "• **`!event open_checkin <id>`** — Open attendance check-in (button + code word)",
+            "• **`!event open_checkin <id>`** — Open check-in (also on `!event manage` dashboard)",
+            "• **`!event checkin <id> <code>`** / **`!event close_checkin <id>`** — Code check-in / close",
             "• **`!event calendar <id>`** — .ics file + Google Calendar link",
             "• **`!event list`** — List all community events & statuses",
             "",
@@ -1558,13 +1596,25 @@ class EventsCog(commands.Cog, name="Events"):
         self, guild: discord.Guild, event: Dict[str, Any],
         action: str = "upsert",
     ) -> bool:
+        ok, _warning = await self.sync_native_event_detailed(
+            guild, event, action=action)
+        return ok
+
+    async def sync_native_event_detailed(
+        self, guild: discord.Guild, event: Dict[str, Any],
+        action: str = "upsert",
+    ) -> Tuple[bool, Optional[str]]:
         """Mirror a ClubHub event to a native Discord Scheduled Event.
 
-        Never raises: missing Manage Events permission, a past start time
-        or any API failure is logged and reported as False.
+        Never raises. Returns (ok, organizer_warning): on skip/failure
+        the warning is human-readable so publish can surface it instead
+        of failing silently (live-test bug). Location is sent as an
+        external location string, so a non-existent voice channel name
+        like 'VC #Auditorium' is fine for Discord.
         """
         if not self.ev_cfg.native_scheduled_events:
-            return False
+            return False, ("Native Discord Scheduled Event is disabled in "
+                           "config (events.native_scheduled_events).")
         event_id = event["event_id"]
         try:
             existing = await self._fetch_scheduled_event(
@@ -1572,7 +1622,7 @@ class EventsCog(commands.Cog, name="Events"):
             )
             if action in ("cancel", "delete", "conclude"):
                 if existing is None:
-                    return False
+                    return False, None
                 if action == "cancel":
                     try:
                         await existing.cancel(
@@ -1602,7 +1652,7 @@ class EventsCog(commands.Cog, name="Events"):
                     await self.db.set_event_scheduled_id(
                         event_id, None, guild_id=guild.id
                     )
-                return True
+                return True, None
 
             # upsert (publish / re-publish)
             start = self.event_start(event)
@@ -1611,13 +1661,16 @@ class EventsCog(commands.Cog, name="Events"):
                     "Event #%s has no parseable start; skipping native "
                     "Scheduled Event sync.", event_id,
                 )
-                return False
+                return False, ("Native Discord Scheduled Event was NOT "
+                               "created: the event start time could not "
+                               "be parsed.")
             if start <= datetime.now(timezone.utc):
                 logger.warning(
                     "Event #%s starts in the past; Discord will not accept "
                     "a Scheduled Event for it.", event_id,
                 )
-                return False
+                return False, ("Native Discord Scheduled Event was NOT "
+                               "created: the start time is in the past.")
             end = self.event_end(event) or (
                 start + timedelta(minutes=self.ev_cfg.default_duration_minutes)
             )
@@ -1636,7 +1689,7 @@ class EventsCog(commands.Cog, name="Events"):
                 await existing.edit(
                     reason=f"ClubHub event #{event_id} updated", **kwargs
                 )
-                return True
+                return True, None
             created = await guild.create_scheduled_event(
                 entity_type=discord.EntityType.external,
                 privacy_level=discord.PrivacyLevel.guild_only,
@@ -1646,14 +1699,18 @@ class EventsCog(commands.Cog, name="Events"):
             await self.db.set_event_scheduled_id(
                 event_id, created.id, guild_id=guild.id
             )
-            return True
+            return True, None
         except Exception as e:
             logger.warning(
                 "Native Scheduled Event sync (%s) failed for event #%s: %s "
                 "(bot needs the Manage Events permission)",
                 action, event_id, e,
             )
-            return False
+            return False, ("Native Discord Scheduled Event sync failed "
+                           f"({type(e).__name__}: {e}). The ClubHub event "
+                           "is published, but it will not appear in "
+                           "Discord's Events tab — check the bot has the "
+                           "Manage Events permission.")
 
     async def cancel_event_action(
         self, guild: discord.Guild, event_id: int
@@ -1838,7 +1895,9 @@ class EventsCog(commands.Cog, name="Events"):
         if event.get("status") != "published":
             return False, "Check-in is only open for published events."
         if not event.get("checkin_opened_at"):
-            return False, "The organizer has not opened check-in yet."
+            return False, ("The organizer has not opened check-in yet. Organizers: "
+                           f"open it from `!event manage {event_id}` (Open Check-In button) "
+                           f"or `!event open_checkin {event_id}`.")
         if event.get("checkin_closed_at"):
             return False, "Check-in has been closed by the organizer."
         if method == "code":
@@ -2155,12 +2214,18 @@ class EventsCog(commands.Cog, name="Events"):
 
         await self.db.publish_event(event_id, channel_id=events_ch.id, message_id=msg.id, guild_id=guild.id)
         published = await self.db.get_event_for_guild(event_id, guild.id) or event
-        await self.sync_native_event(guild, published, action="upsert")
+        native_ok, native_warning = await self.sync_native_event_detailed(
+            guild, published, action="upsert")
+        if native_warning:
+            logger.warning("Event #%s publish native sync: %s",
+                           event_id, native_warning)
         return {
             "success": True,
             "channel_mention": events_ch.mention,
             "message_id": msg.id,
             "channel_id": events_ch.id,
+            "native_scheduled_event": native_ok,
+            "native_warning": native_warning,
         }
 
     # =========================================================================
@@ -2175,12 +2240,18 @@ class EventsCog(commands.Cog, name="Events"):
             "• `!post_event_panel` - Deploy the permanent event creation panel with instructions\n"
             "• `!setup_event_channel` - Create and lock dedicated #create-event channel\n"
             "• `!event create` - Open interactive popup form to plan an event draft\n"
-            "• `!event create <Title> | <Time> | <Location> | [Description]` - Create draft via chat\n"
+            "• `!event create <Title> | <YYYY-MM-DD> | <HH:MM TZ> | <Location> | [Description]` - Create draft via chat\n"
             "• `!event publish <id>` - Broadcast a draft event to the events channel\n"
+            "• `!event manage [id]` - Management dashboard (Open Check-In, conclude, cancel, delete)\n"
+            "• `!event open_checkin <id> [code]` - Open attendance check-in (button + code word)\n"
+            "• `!event checkin <id> <code>` - Check in with the code word\n"
+            "• `!event close_checkin <id>` - Close check-in\n"
             "• `!event list` - View current and scheduled events\n"
-            "• `!event summary <id>` - View attendee RSVP breakdown\n"
-            "• `!event cancel <id>` - Cancel a published or scheduled event\n\n"
-            "*Slash commands:* `/event_create`, `/event_publish`, `/event_summary`, `/post_event_panel`"
+            "• `!event summary <id>` - RSVP, attendance, no-shows & feedback\n"
+            "• `!event calendar <id>` - .ics file + Google Calendar link\n"
+            "• `!event conclude <id>` / `!event cancel <id>` / `!event delete <id>`\n\n"
+            "*Slash commands:* `/event_create`, `/event_publish`, `/event_manage`, "
+            "`/event_open_checkin`, `/event_checkin`, `/event_summary`, `/post_event_panel`"
         )
 
     @event_group.command(name="post_panel")
@@ -2300,7 +2371,9 @@ class EventsCog(commands.Cog, name="Events"):
         assert ctx.guild is not None
         result = await self.publish_event_to_channel(ctx.guild, event_id)
         if result["success"]:
-            await ctx.send(f"✅ Event #{event_id} published to {result['channel_mention']}!")
+            warning = result.get("native_warning")
+            await ctx.send(f"✅ Event #{event_id} published to {result['channel_mention']}!"
+                           + (f"\n⚠️ {warning}" if warning else ""))
         else:
             await ctx.send(f"⚠️ {result['error']}")
 
@@ -2352,7 +2425,7 @@ class EventsCog(commands.Cog, name="Events"):
                 await ctx.send(f"⚠️ Event #{event_id} not found.")
                 return
             embed = await self.build_event_detail_embed(event)
-            view = EventDetailManageView(self, event_id)
+            view = EventDetailManageView(self, event_id, checkin_open=bool(event.get("checkin_opened_at")) and not event.get("checkin_closed_at"))
             await ctx.send(
                 f"🛠️ **Managing Event #{event_id}** — Choose an action below:",
                 embed=embed,
@@ -2601,8 +2674,10 @@ class EventsCog(commands.Cog, name="Events"):
         assert interaction.guild is not None
         result = await self.publish_event_to_channel(interaction.guild, event_id)
         if result["success"]:
+            warning = result.get("native_warning")
             await interaction.response.send_message(
-                f"✅ Event #{event_id} published to {result['channel_mention']}!",
+                f"✅ Event #{event_id} published to {result['channel_mention']}!"
+                + (f"\n⚠️ {warning}" if warning else ""),
                 ephemeral=True,
             )
         else:
@@ -2677,7 +2752,7 @@ class EventsCog(commands.Cog, name="Events"):
                 await interaction.response.send_message(f"⚠️ Event #{event_id} not found.", ephemeral=True)
                 return
             embed = await self.build_event_detail_embed(event)
-            view = EventDetailManageView(self, event_id)
+            view = EventDetailManageView(self, event_id, checkin_open=bool(event.get("checkin_opened_at")) and not event.get("checkin_closed_at"))
             await interaction.response.send_message(
                 f"🛠️ **Managing Event #{event_id}** — Choose an action below:",
                 embed=embed,
@@ -2823,6 +2898,19 @@ class EventsCog(commands.Cog, name="Events"):
         await ctx.send(
             embed=await self.build_event_summary_embed(event, ctx.guild)
         )
+
+    @commands.command(name="event_open_checkin")
+    async def event_open_checkin_standalone_cmd(
+        self, ctx: commands.Context, event_id: int,
+        code: Optional[str] = None,
+    ) -> None:
+        await self.open_checkin_cmd(ctx, event_id=event_id, code=code)
+
+    @commands.command(name="event_checkin")
+    async def event_checkin_standalone_cmd(
+        self, ctx: commands.Context, event_id: int, code: str
+    ) -> None:
+        await self.checkin_cmd(ctx, event_id=event_id, code=code)
 
     @commands.command(name="event_calendar")
     async def event_calendar_standalone_cmd(
