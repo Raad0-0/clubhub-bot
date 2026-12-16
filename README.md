@@ -47,7 +47,7 @@ It provides a unified foundation for **triage-first ticket handling**, **private
 * **Welcome & Interests (Onboarding)**:
   * Joining = general member: auto-role on join, no application/approval. Friendly welcome with an interest picker (`!interests` / `/interests`); interests stored in SQLite and mirrored to same-named roles if they exist.
   * Committee interest analytics (`!interest_stats`) for planning events toward what members pick; `/whois` member directory; opt-in birthday + join-anniversary announcements.
-  * Committee-only team-role self-assign (`!team_roles`) — Admin/HR/Core Committee can never be self-assigned. Admin posts the standing panel with `!onboarding_panel`. Configured under `onboarding:` in YAML.
+  * Committee-only team-role self-assign (`!team_roles` / `/team_roles`) — Admin/HR/Core Committee can never be self-assigned. Panels are split because Discord can't hide a public message's components per-user: Admin posts the public interests+birthday panel with `!onboarding_panel` (everyone-safe), and Committee/Core/Admin post the team-role panel with `!team_panel` in a Committee-only channel. Configured under `onboarding:` in YAML.
 * **Club Operations**:
   * Meeting mode (`!meeting_start`): agenda, attendance check-in button, end-of-meeting minutes modal (decisions/notes/action items) posted to `#meeting-notes`; action items become tasks. `!meetings` lists past meetings.
   * Task board (`!task_create @member Title ; YYYY-MM-DD`): Committee assignees only, todo/doing/done, `!tasks mine|team|overdue`, daily overdue DM nudge (once per task per day).
@@ -184,8 +184,8 @@ until then, treat free-tier data as temporary, or move to a host with
 persistent storage.
 
 After the first deploy, run `!clubhub sync` once in Discord so slash
-commands appear, then post the panels (`!post_panel`,
-`!onboarding_panel`).
+commands appear, then post the panels (`!post_panel`, `!onboarding_panel` in a public
+channel, `!team_panel` in a Committee-only channel).
 
 ---
 

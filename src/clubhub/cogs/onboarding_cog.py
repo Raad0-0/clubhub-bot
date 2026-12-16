@@ -247,7 +247,44 @@ class InterestPickerView(ui.View):
 
 
 class OnboardingPanelView(ui.View):
-    """Standing panel (placed by an admin): interests, team roles, birthday."""
+    """Public standing panel: interests + birthday only.
+
+    Discord components on a public message are visible to everyone who can
+    see the channel — they cannot be hidden per-user — so the Committee
+    team-role select deliberately does NOT live here. It has its own
+    panel (TeamPanelView) for a Committee-only channel.
+    """
+
+    def __init__(self, cog: "OnboardingCog"):
+        super().__init__(timeout=None)
+        self.add_item(InterestSelect(cog))
+        self.add_item(BirthdayButton(cog))
+
+
+class TeamPanelView(ui.View):
+    """Committee team-role panel: team-role toggle select only.
+
+    Post with ``!team_panel`` in a Committee-only channel so general
+    members never see the slot. The toggle itself is also gated in
+    ``handle_team_role_toggle`` as a second line of defence.
+    """
+
+    def __init__(self, cog: "OnboardingCog"):
+        super().__init__(timeout=None)
+        self.add_item(TeamRoleSelect(cog))
+
+
+class LegacyOnboardingPanelView(ui.View):
+    """Pre-split combined panel (interests + team roles + birthday).
+
+    Registered only so panel messages posted before the split keep
+    working after an update: discord.py dispatches persistent components
+    by custom_id, and this view re-registers all three legacy custom_ids
+    with the same gated callbacks. The old message still *shows* the
+    team select to everyone until an admin deletes and re-posts it with
+    ``!onboarding_panel`` — visibility is a property of the message, not
+    the view — but non-Committee clicks are refused as before.
+    """
 
     def __init__(self, cog: "OnboardingCog"):
         super().__init__(timeout=None)
@@ -313,6 +350,16 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
         return self._has_role(member, [self.cfg.committee_role])
 
     def can_view_analytics(self, member: Any) -> bool:
+        return (
+            self.is_admin(member)
+            or self.is_committee(member)
+            or self._has_role(member, self.cfg.core_roles)
+        )
+
+    def can_use_team_roles(self, member: Any) -> bool:
+        """Who may toggle team roles / post the team panel:
+        Committee, Core Committee, or Admin. (The Admin/HR/Core *roles*
+        themselves remain hard-denylisted from self-assign.)"""
         return (
             self.is_admin(member)
             or self.is_committee(member)
@@ -477,7 +524,7 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
     ) -> tuple[List[str], List[str]]:
         """Toggle team roles. Returns (now_held, denied). Denied covers
         non-Committee members and any denylisted/non-configured role."""
-        if not (self.is_committee(member) or self.is_admin(member)):
+        if not self.can_use_team_roles(member):
             return [], list(selected)
         allowed = {
             _norm(r): r
@@ -520,7 +567,7 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
                 "Use this inside the server.", ephemeral=True
             )
             return
-        if not (self.is_committee(interaction.user) or self.is_admin(interaction.user)):
+        if not self.can_use_team_roles(interaction.user):
             await interaction.response.send_message(
                 "⛔ Team roles are for Committee members. "
                 "General members can pick interests instead!",
@@ -677,14 +724,12 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
     @commands.command(name="team_roles")
     async def team_roles_cmd(self, ctx: commands.Context) -> None:
         """Committee: toggle your team/department roles."""
-        if not ctx.guild or not (
-            self.is_committee(ctx.author) or self.is_admin(ctx.author)
-        ):
+        if not ctx.guild or not self.can_use_team_roles(ctx.author):
             await ctx.send("⛔ Team roles are for Committee members.")
             return
         await ctx.send(
             "🧩 Select team roles to add/remove:",
-            view=OnboardingPanelView(self),
+            view=TeamPanelView(self),
         )
 
     @app_commands.command(
@@ -692,35 +737,58 @@ class OnboardingCog(commands.Cog, name="Onboarding"):
     )
     async def team_roles_slash(self, interaction: discord.Interaction) -> None:
         if not interaction.guild or not isinstance(interaction.user, discord.Member) \
-                or not (self.is_committee(interaction.user)
-                        or self.is_admin(interaction.user)):
+                or not self.can_use_team_roles(interaction.user):
             await interaction.response.send_message(
                 "⛔ Team roles are for Committee members.", ephemeral=True
             )
             return
         await interaction.response.send_message(
             "🧩 Select team roles to add/remove:",
-            view=OnboardingPanelView(self),
+            view=TeamPanelView(self),
             ephemeral=True,
         )
 
     @commands.command(name="onboarding_panel")
     async def onboarding_panel_cmd(self, ctx: commands.Context) -> None:
-        """Admin: post the standing interests/team-roles panel here."""
+        """Admin: post the public interests panel here (everyone-safe:
+        interests + birthday only, no Committee slot)."""
         if not ctx.guild or not self.is_admin(ctx.author):
             await ctx.send("⛔ Only Administrators may post the onboarding panel.")
             return
         await ctx.send(
             embed=discord.Embed(
-                title="✨ Interests & Teams",
+                title="✨ Pick Your Interests",
                 description=(
-                    "Everyone: pick your interests so we can plan events "
-                    "toward them.\nCommittee: toggle your team roles.\n"
+                    "Tell us what you're into so we can plan events "
+                    "toward them. Select again anytime to add/remove.\n"
                     "Optional: set your birthday for a shoutout 🎂"
                 ),
                 color=self.config.community.branding.color,
             ),
             view=OnboardingPanelView(self),
+        )
+
+    @commands.command(name="team_panel")
+    async def team_panel_cmd(self, ctx: commands.Context) -> None:
+        """Committee/Core/Admin: post the team-role panel here. Post it
+        in a Committee-only channel — Discord cannot hide a message's
+        components from members who can see the channel."""
+        if not ctx.guild or not self.can_use_team_roles(ctx.author):
+            await ctx.send(
+                "⛔ Only Committee/Core/Admin may post the team panel."
+            )
+            return
+        await ctx.send(
+            embed=discord.Embed(
+                title="🧩 Committee Team Roles",
+                description=(
+                    "Committee: toggle your team/department roles below — "
+                    "select a role to add it, select it again to remove it.\n"
+                    "Admin, HR and Core Committee are never self-assignable."
+                ),
+                color=self.config.community.branding.color,
+            ),
+            view=TeamPanelView(self),
         )
 
     @commands.command(name="interest_stats")

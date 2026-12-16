@@ -8,7 +8,10 @@ import discord
 import pytest
 
 from clubhub.cogs.onboarding_cog import (
+    LegacyOnboardingPanelView,
     OnboardingCog,
+    OnboardingPanelView,
+    TeamPanelView,
     anniversary_years,
     assignable_team_roles,
     format_interest_analytics,
@@ -351,4 +354,89 @@ async def test_celebrations_announce_once_and_opt_in_only(tmp_path):
 
     # Second run same day: claimed already, nothing re-posted.
     assert await cog.run_celebrations(guild, today=date(2026, 12, 16)) == []
+    await db.close()
+
+
+# -- panel split (public interests vs Committee team roles) --------------------
+
+def _custom_ids(view):
+    return [getattr(item, "custom_id", None) for item in view.children]
+
+
+async def test_public_panel_has_no_team_select(tmp_path):
+    cog, db = await _cog(tmp_path)
+    public_ids = _custom_ids(OnboardingPanelView(cog))
+    assert public_ids == [
+        "clubhub:onboarding_interests",
+        "clubhub:onboarding_birthday",
+    ]
+    assert "clubhub:onboarding_team_roles" not in public_ids
+    # Team panel is the team select only; legacy combined view still
+    # registers all three custom_ids so pre-split messages keep working.
+    assert _custom_ids(TeamPanelView(cog)) == ["clubhub:onboarding_team_roles"]
+    assert _custom_ids(LegacyOnboardingPanelView(cog)) == [
+        "clubhub:onboarding_interests",
+        "clubhub:onboarding_team_roles",
+        "clubhub:onboarding_birthday",
+    ]
+    await db.close()
+
+
+def _fake_ctx(guild, author):
+    return SimpleNamespace(guild=guild, author=author, send=AsyncMock())
+
+
+async def test_team_panel_command_gated(tmp_path):
+    cog, db = await _cog(tmp_path)
+    guild = FakeGuild(
+        ["Members", "Committee", "Core Committee", "Admin", "Photography"]
+    )
+
+    # General member: refused, no panel posted.
+    general = FakeMember(guild, user_id=1, role_names=["Members"])
+    ctx = _fake_ctx(guild, general)
+    await cog.team_panel_cmd.callback(cog, ctx)
+    ctx.send.assert_awaited_once()
+    assert "⛔" in ctx.send.await_args.args[0]
+    assert "view" not in ctx.send.await_args.kwargs
+
+    # Committee, Core, and Admin may post it; view is team-select only.
+    for user_id, roles in [
+        (2, ["Committee"]), (3, ["Core Committee"]), (4, ["Admin"]),
+    ]:
+        ctx = _fake_ctx(guild, FakeMember(guild, user_id=user_id, role_names=roles))
+        await cog.team_panel_cmd.callback(cog, ctx)
+        kwargs = ctx.send.await_args.kwargs
+        assert isinstance(kwargs["view"], TeamPanelView)
+        assert _custom_ids(kwargs["view"]) == ["clubhub:onboarding_team_roles"]
+        assert "Committee" in kwargs["embed"].title
+    await db.close()
+
+
+async def test_onboarding_panel_command_public_text(tmp_path):
+    cog, db = await _cog(tmp_path)
+    guild = FakeGuild(["Members", "Admin", "Photography"])
+
+    # Non-admin cannot post the standing panel.
+    ctx = _fake_ctx(guild, FakeMember(guild, user_id=1, role_names=["Members"]))
+    await cog.onboarding_panel_cmd.callback(cog, ctx)
+    assert "⛔" in ctx.send.await_args.args[0]
+
+    ctx = _fake_ctx(guild, FakeMember(guild, user_id=2, role_names=["Admin"]))
+    await cog.onboarding_panel_cmd.callback(cog, ctx)
+    kwargs = ctx.send.await_args.kwargs
+    assert isinstance(kwargs["view"], OnboardingPanelView)
+    assert "clubhub:onboarding_team_roles" not in _custom_ids(kwargs["view"])
+    text = f"{kwargs['embed'].title} {kwargs['embed'].description}".lower()
+    assert "committee" not in text
+    assert "team" not in text
+    await db.close()
+
+
+async def test_core_member_can_toggle_team_roles(tmp_path):
+    cog, db = await _cog(tmp_path)
+    guild = FakeGuild(["Core Committee", "Photography"])
+    core = FakeMember(guild, role_names=["Core Committee"])
+    held, denied = await cog.apply_team_role_toggle(core, ["Photography"])
+    assert held == ["Photography"] and denied == []
     await db.close()

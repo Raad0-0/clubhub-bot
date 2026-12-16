@@ -96,13 +96,18 @@ class ClubHubBot(commands.Bot):
 
         from clubhub.cogs.onboarding_cog import (
             InterestPickerView,
+            LegacyOnboardingPanelView,
             OnboardingPanelView,
+            TeamPanelView,
         )
 
         onboarding_cog = self.get_cog("Onboarding")
         if onboarding_cog is not None:
             self.add_view(InterestPickerView(onboarding_cog))  # type: ignore
             self.add_view(OnboardingPanelView(onboarding_cog))  # type: ignore
+            self.add_view(TeamPanelView(onboarding_cog))  # type: ignore
+            # Pre-split combined panels keep working until re-posted.
+            self.add_view(LegacyOnboardingPanelView(onboarding_cog))  # type: ignore
 
         from clubhub.cogs.operations_cog import (
             AnnouncementView,
