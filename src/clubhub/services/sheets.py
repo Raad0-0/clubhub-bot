@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -25,6 +26,7 @@ class GoogleSheetsService:
         self.db = db
         self._service = None
         self._initialized = False
+        self._queue_lock = asyncio.Lock()
 
     def is_enabled(self) -> bool:
         return bool(self.config.enabled and self.config.spreadsheet_id)
@@ -89,7 +91,15 @@ class GoogleSheetsService:
             await self.process_queue()
 
     async def process_queue(self) -> None:
-        """Process pending items in the SQLite retry queue."""
+        """Process pending items in the SQLite retry queue.
+
+        Serialized with a lock: concurrent record_ticket_event calls would
+        otherwise read the same pending rows and append them twice.
+        """
+        async with self._queue_lock:
+            await self._process_queue_locked()
+
+    async def _process_queue_locked(self) -> None:
         if not self.is_enabled():
             return
 
@@ -131,12 +141,13 @@ class GoogleSheetsService:
                 range_name = f"{worksheet}!A:L"
                 
                 # Executed in a thread to keep async loop non-blocking
-                import asyncio
                 await asyncio.to_thread(
                     self._service.spreadsheets().values().append(
                         spreadsheetId=self.config.spreadsheet_id,
                         range=range_name,
-                        valueInputOption="USER_ENTERED",
+                        # RAW: user text (e.g. a subject starting with "=") must
+                        # never be interpreted as a spreadsheet formula.
+                        valueInputOption="RAW",
                         insertDataOption="INSERT_ROWS",
                         body=body,
                     ).execute

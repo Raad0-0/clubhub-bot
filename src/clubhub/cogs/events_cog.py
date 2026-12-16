@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import logging
-from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import discord
 from discord import app_commands, ui
-from discord.ext import commands
+from discord.ext import commands, tasks
+
+from clubhub.services.event_calendar import (
+    build_ics,
+    google_calendar_url,
+    parse_event_end,
+    parse_event_start,
+)
 
 if TYPE_CHECKING:
     from clubhub.bot import ClubHubBot
@@ -98,7 +107,10 @@ class EventQuestionReplyModal(ui.Modal):
 
         if self.question_id:
             await self.cog.db.review_event_question(
-                self.question_id, status="answered", reviewer_id=interaction.user.id
+                self.question_id,
+                status="answered",
+                reviewer_id=interaction.user.id,
+                guild_id=interaction.guild.id if interaction.guild else None,
             )
 
         if dm_sent:
@@ -216,8 +228,13 @@ class EventRsvpView(ui.View):
                     except Exception:
                         pass
 
-        if not event_id:
+        if not event_id or not interaction.guild:
             await interaction.response.send_message("Event could not be determined.", ephemeral=True)
+            return
+
+        event = await self.cog.db.get_event_for_guild(event_id, interaction.guild.id)
+        if not event:
+            await interaction.response.send_message("Event not found on this server.", ephemeral=True)
             return
 
         await self.cog.db.set_rsvp(
@@ -225,6 +242,7 @@ class EventRsvpView(ui.View):
             user_id=interaction.user.id,
             user_name=str(interaction.user.display_name),
             response=response_type,
+            guild_id=interaction.guild.id,
         )
 
         labels = {"going": "Going 🎉", "maybe": "Maybe 🤔", "cant_attend": "Can't Attend 😔"}
@@ -282,12 +300,264 @@ class EventRsvpView(ui.View):
                 except Exception:
                     pass
 
-        if not event_id:
+        if not event_id or not interaction.guild:
             await interaction.response.send_message("Event not found.", ephemeral=True)
+            return
+
+        event = await self.cog.db.get_event_for_guild(event_id, interaction.guild.id)
+        if not event:
+            await interaction.response.send_message("Event not found on this server.", ephemeral=True)
             return
 
         modal = EventQuestionModal(self.cog, event_id)
         await interaction.response.send_modal(modal)
+
+    @ui.button(
+        label="Check In",
+        style=discord.ButtonStyle.success,
+        custom_id="clubhub:event_checkin",
+        emoji="🎟️",
+        row=1,
+    )
+    async def checkin_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        if not self.cog or not interaction.guild:
+            return
+        event_id = _event_id_from_interaction(self.event_id, interaction)
+        if not event_id:
+            await interaction.response.send_message("Event not found.", ephemeral=True)
+            return
+        ok, message = await self.cog.attempt_checkin(
+            interaction.guild, interaction.user, event_id, method="button"
+        )
+        await interaction.response.send_message(
+            ("✅ " if ok else "⚠️ ") + message, ephemeral=True
+        )
+
+    @ui.button(
+        label="Code Check-In",
+        style=discord.ButtonStyle.secondary,
+        custom_id="clubhub:event_checkin_code",
+        emoji="🔑",
+        row=1,
+    )
+    async def checkin_code_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        if not self.cog:
+            return
+        event_id = _event_id_from_interaction(self.event_id, interaction)
+        if not event_id:
+            await interaction.response.send_message("Event not found.", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            EventCheckinCodeModal(self.cog, event_id)
+        )
+
+    @ui.button(
+        label="Add to Calendar",
+        style=discord.ButtonStyle.secondary,
+        custom_id="clubhub:event_calendar",
+        emoji="🗓️",
+        row=1,
+    )
+    async def calendar_btn(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        if not self.cog or not interaction.guild:
+            return
+        event_id = _event_id_from_interaction(self.event_id, interaction)
+        event = (
+            await self.cog.db.get_event_for_guild(event_id, interaction.guild.id)
+            if event_id else None
+        )
+        if not event:
+            await interaction.response.send_message("Event not found.", ephemeral=True)
+            return
+        ics, url = self.cog.calendar_payload(event)
+        if not ics and not url:
+            await interaction.response.send_message(
+                "Calendar export is unavailable for this event (no parseable start time).",
+                ephemeral=True,
+            )
+            return
+        file = (
+            discord.File(io.BytesIO(ics.encode("utf-8")),
+                         filename=f"clubhub-event-{event_id}.ics")
+            if ics else None
+        )
+        await interaction.response.send_message(
+            f"🗓️ **{event['title']}**\nGoogle Calendar: {url}",
+            file=file,
+            ephemeral=True,
+        )
+
+
+
+def _event_id_from_interaction(
+    view_event_id: Optional[int], interaction: discord.Interaction
+) -> Optional[int]:
+    if view_event_id:
+        return view_event_id
+    message = getattr(interaction, "message", None)
+    if message is not None and getattr(message, "embeds", None):
+        footer = message.embeds[0].footer.text or ""
+        if "Event ID: " in footer:
+            try:
+                return int(footer.split("Event ID: ")[1].split()[0])
+            except Exception:
+                return None
+    return None
+
+
+class EventCheckinCodeModal(ui.Modal, title="Event Check-In"):
+    """Code-word check-in submitted from the event card."""
+
+    def __init__(self, cog: EventsCog, event_id: int):
+        super().__init__()
+        self.cog = cog
+        self.event_id = event_id
+        self.code_input = ui.TextInput(
+            label="Code word announced by the organizer",
+            max_length=32,
+            required=True,
+        )
+        self.add_item(self.code_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Check-in only works inside the server.", ephemeral=True
+            )
+            return
+        ok, message = await self.cog.attempt_checkin(
+            interaction.guild, interaction.user, self.event_id,
+            method="code", code=self.code_input.value,
+        )
+        await interaction.response.send_message(
+            ("✅ " if ok else "⚠️ ") + message, ephemeral=True
+        )
+
+
+class EventFeedbackCommentModal(ui.Modal, title="Event Feedback"):
+    """Optional free-text comment; guild id is carried because feedback
+    prompts arrive by DM, where interaction.guild is None."""
+
+    def __init__(self, cog: EventsCog, event_id: int, guild_id: int):
+        super().__init__()
+        self.cog = cog
+        self.event_id = event_id
+        self.guild_id = guild_id
+        self.comment_input = ui.TextInput(
+            label="Your comment (optional detail)",
+            style=discord.TextStyle.paragraph,
+            max_length=1000,
+            required=True,
+        )
+        self.add_item(self.comment_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        ok, message = await self.cog.submit_feedback(
+            self.guild_id, interaction.user, self.event_id,
+            comment=self.comment_input.value.strip(),
+        )
+        await interaction.response.send_message(
+            ("✅ " if ok else "⚠️ ") + message, ephemeral=True
+        )
+
+
+class EventFeedbackView(ui.View):
+    """Persistent 1-5 star feedback buttons (sent by DM after conclude).
+
+    The guild is resolved from the event row, since DMs have no guild.
+    """
+
+    def __init__(
+        self, cog: Optional[EventsCog] = None,
+        event_id: Optional[int] = None,
+    ):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.event_id = event_id
+
+    async def _guild_id(self, event_id: int) -> Optional[int]:
+        assert self.cog is not None
+        event = await self.cog.db.get_event(event_id)
+        return event["guild_id"] if event else None
+
+    async def _rate(
+        self, interaction: discord.Interaction, rating: int
+    ) -> None:
+        if not self.cog:
+            return
+        event_id = _event_id_from_interaction(self.event_id, interaction)
+        if not event_id:
+            await interaction.response.send_message(
+                "Event could not be determined.", ephemeral=True
+            )
+            return
+        guild_id = await self._guild_id(event_id)
+        if guild_id is None:
+            await interaction.response.send_message(
+                "Event not found.", ephemeral=True
+            )
+            return
+        ok, message = await self.cog.submit_feedback(
+            guild_id, interaction.user, event_id, rating=rating
+        )
+        await interaction.response.send_message(
+            ("✅ " if ok else "⚠️ ")
+            + (f"You rated it {rating}⭐. " if ok else "")
+            + message,
+            ephemeral=True,
+        )
+
+    @ui.button(label="1⭐", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:feedback_1")
+    async def rate_1(self, interaction: discord.Interaction,
+                     button: ui.Button) -> None:
+        await self._rate(interaction, 1)
+
+    @ui.button(label="2⭐", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:feedback_2")
+    async def rate_2(self, interaction: discord.Interaction,
+                     button: ui.Button) -> None:
+        await self._rate(interaction, 2)
+
+    @ui.button(label="3⭐", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:feedback_3")
+    async def rate_3(self, interaction: discord.Interaction,
+                     button: ui.Button) -> None:
+        await self._rate(interaction, 3)
+
+    @ui.button(label="4⭐", style=discord.ButtonStyle.secondary,
+               custom_id="clubhub:feedback_4")
+    async def rate_4(self, interaction: discord.Interaction,
+                     button: ui.Button) -> None:
+        await self._rate(interaction, 4)
+
+    @ui.button(label="5⭐", style=discord.ButtonStyle.success,
+               custom_id="clubhub:feedback_5")
+    async def rate_5(self, interaction: discord.Interaction,
+                     button: ui.Button) -> None:
+        await self._rate(interaction, 5)
+
+    @ui.button(label="Add a comment", style=discord.ButtonStyle.primary,
+               emoji="💬", custom_id="clubhub:feedback_comment", row=1)
+    async def comment_btn(self, interaction: discord.Interaction,
+                          button: ui.Button) -> None:
+        if not self.cog:
+            return
+        event_id = _event_id_from_interaction(self.event_id, interaction)
+        if not event_id:
+            await interaction.response.send_message(
+                "Event could not be determined.", ephemeral=True
+            )
+            return
+        guild_id = await self._guild_id(event_id)
+        if guild_id is None:
+            await interaction.response.send_message(
+                "Event not found.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            EventFeedbackCommentModal(self.cog, event_id, guild_id)
+        )
 
 
 class DraftPublishView(ui.View):
@@ -368,7 +638,12 @@ def parse_and_validate_calendar_event(
         )
 
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            from zoneinfo import ZoneInfo
+
+            dt = dt.replace(tzinfo=ZoneInfo(default_tz))
+        except Exception:
+            dt = dt.replace(tzinfo=timezone.utc)
 
     unix_ts = int(dt.timestamp())
     dt_readable = dt.strftime("%Y-%m-%d %I:%M %p %Z").strip()
@@ -454,24 +729,12 @@ class EventDetailManageView(ui.View):
             return
 
         assert interaction.guild is not None
-        event = await self.cog.db.get_event(self.event_id)
+        event = await self.cog.db.get_event_for_guild(self.event_id, interaction.guild.id)
         if not event:
             await interaction.response.send_message(f"Event #{self.event_id} not found.", ephemeral=True)
             return
 
-        await self.cog.db.cancel_event(self.event_id)
-        if event.get("channel_id") and event.get("message_id"):
-            ch = interaction.guild.get_channel(event["channel_id"])
-            if isinstance(ch, discord.TextChannel):
-                try:
-                    msg = await ch.fetch_message(event["message_id"])
-                    if msg.embeds:
-                        embed = msg.embeds[0]
-                        embed.title = f"🛑 [CANCELLED] {event['title']}"
-                        embed.color = self.cog.config.community.branding.error_color
-                        await msg.edit(embed=embed, view=None)
-                except Exception:
-                    pass
+        await self.cog.cancel_event_action(interaction.guild, self.event_id)
 
         button.disabled = True
         button.label = "Cancelled 🛑"
@@ -491,7 +754,10 @@ class EventDetailManageView(ui.View):
             )
             return
 
-        event = await self.cog.db.get_event(self.event_id)
+        if not interaction.guild:
+            await interaction.response.send_message("This can only be used in a server.", ephemeral=True)
+            return
+        event = await self.cog.db.get_event_for_guild(self.event_id, interaction.guild.id)
         if not event:
             await interaction.response.send_message(f"Event #{self.event_id} not found.", ephemeral=True)
             return
@@ -545,7 +811,10 @@ class EventSelectDropdown(ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         event_id = int(self.values[0])
-        event = await self.cog.db.get_event(event_id)
+        if not interaction.guild:
+            await interaction.response.send_message("This can only be used in a server.", ephemeral=True)
+            return
+        event = await self.cog.db.get_event_for_guild(event_id, interaction.guild.id)
         if not event:
             await interaction.response.send_message(f"Event #{event_id} not found.", ephemeral=True)
             return
@@ -722,7 +991,8 @@ class EventCreateModal(ui.Modal, title="Create Community Event Draft"):
         assert interaction.guild is not None
 
         is_valid, formatted_time, unix_ts, err_msg = parse_and_validate_calendar_event(
-            self.date_input.value, self.time_input.value
+            self.date_input.value, self.time_input.value,
+            default_tz=self.cog.config.events.default_timezone,
         )
         if not is_valid:
             await interaction.response.send_message(err_msg or "Invalid date format.", ephemeral=True)
@@ -738,6 +1008,10 @@ class EventCreateModal(ui.Modal, title="Create Community Event Draft"):
             location=self.location_input.value.strip(),
             audience="public",
             status="draft",
+            starts_at=(
+                datetime.fromtimestamp(unix_ts, tz=timezone.utc).isoformat()
+                if unix_ts else None
+            ),
         )
 
         embed = discord.Embed(
@@ -766,6 +1040,16 @@ class EventsCog(commands.Cog, name="Events"):
         self.bot = bot
         self.config = bot.config
         self.db = bot.db
+        try:
+            if not self.event_worker.is_running():
+                self.event_worker.start()
+        except RuntimeError:
+            # Constructed outside a running loop (unit tests); the worker
+            # is started by setup() in production via cog load.
+            pass
+
+    def cog_unload(self) -> None:
+        self.event_worker.cancel()
 
     def is_user_organizer(self, user: Union[discord.User, discord.Member]) -> bool:
         if not isinstance(user, discord.Member) and not hasattr(user, "guild_permissions"):
@@ -955,7 +1239,9 @@ class EventsCog(commands.Cog, name="Events"):
             "• **`!event delete <id>`** / **`!event_delete <id>`** — Remove/delete event message completely from `#events`",
             "• **`!event manage [id]`** / **`!event_manage [id]`** — Open interactive event management dashboard",
             "• **`!event cancel <id>`** / **`!event_cancel <id>`** — Cancel event with cancellation badge",
-            "• **`!event summary <id>`** — View RSVP attendee list *(Going, Maybe, Can't Attend)*",
+            "• **`!event summary <id>`** — RSVP, check-in attendance, no-shows & feedback",
+            "• **`!event open_checkin <id>`** — Open attendance check-in (button + code word)",
+            "• **`!event calendar <id>`** — .ics file + Google Calendar link",
             "• **`!event list`** — List all community events & statuses",
             "",
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
@@ -1010,11 +1296,11 @@ class EventsCog(commands.Cog, name="Events"):
         self, guild: discord.Guild, event_id: int
     ) -> Dict[str, Any]:
         """Mark event as concluded, keep announcement in #events as past record, and lock RSVPs."""
-        event = await self.db.get_event(event_id)
+        event = await self.db.get_event_for_guild(event_id, guild.id)
         if not event:
             return {"success": False, "error": f"Event #{event_id} not found."}
 
-        await self.db.conclude_event(event_id)
+        await self.db.conclude_event(event_id, guild_id=guild.id)
 
         # Update announcement card in #events if published
         if event.get("channel_id") and event.get("message_id"):
@@ -1046,13 +1332,18 @@ class EventsCog(commands.Cog, name="Events"):
                 except Exception as e:
                     logger.warning(f"Could not update concluded event message in #{ch.name}: {e}")
 
+        await self.sync_native_event(guild, event, action="conclude")
+        try:
+            await self.send_feedback_prompts(guild, event)
+        except Exception:
+            logger.exception("Feedback prompts failed for event #%s", event_id)
         return {"success": True, "event": event}
 
     async def delete_event_action(
         self, guild: discord.Guild, event_id: int
     ) -> Dict[str, Any]:
         """Completely remove event from #events channel and archive it."""
-        event = await self.db.get_event(event_id)
+        event = await self.db.get_event_for_guild(event_id, guild.id)
         if not event:
             return {"success": False, "error": f"Event #{event_id} not found."}
 
@@ -1065,12 +1356,15 @@ class EventsCog(commands.Cog, name="Events"):
                 except Exception as e:
                     logger.warning(f"Could not delete message for event #{event_id}: {e}")
 
-        await self.db.delete_event(event_id)
+        await self.sync_native_event(guild, event, action="delete")
+        await self.db.delete_event(event_id, guild_id=guild.id)
         return {"success": True, "event": event}
 
     async def refresh_event_embed(self, message: discord.Message, event_id: int) -> None:
         """Update RSVP counts displayed on an event message."""
-        event = await self.db.get_event(event_id)
+        if not message.guild:
+            return
+        event = await self.db.get_event_for_guild(event_id, message.guild.id)
         if not event or not message.embeds:
             return
 
@@ -1108,14 +1402,20 @@ class EventsCog(commands.Cog, name="Events"):
         if not guild:
             return
 
-        event = await self.db.get_event(event_id)
-        event_title = event["title"] if event else f"Event #{event_id}"
+        event = await self.db.get_event_for_guild(event_id, guild.id)
+        if not event:
+            await interaction.followup.send(
+                "⚠️ That event was not found on this server.", ephemeral=True
+            )
+            return
+        event_title = event["title"]
 
         q_id = await self.db.add_event_question(
             event_id=event_id,
             user_id=interaction.user.id,
             user_name=str(interaction.user.display_name),
             question=question,
+            guild_id=guild.id,
         )
 
         # 1. Resolve the text channel where the event was published
@@ -1214,6 +1514,601 @@ class EventsCog(commands.Cog, name="Events"):
             )
 
     # =========================================================================
+    # Phase 3: native Scheduled Events, reminders, check-in, feedback,
+    # calendar export. ClubHub RSVP is the source of truth; every mirror /
+    # DM side effect is failure-isolated so it can never break publishing,
+    # concluding, cancelling or deleting the ClubHub event itself.
+    # =========================================================================
+
+    @property
+    def ev_cfg(self):  # type: ignore[no-untyped-def]
+        return self.config.events
+
+    def event_start(self, event: Dict[str, Any]) -> Optional[datetime]:
+        return parse_event_start(event, self.ev_cfg.default_timezone)
+
+    def event_end(self, event: Dict[str, Any]) -> Optional[datetime]:
+        return parse_event_end(
+            event, self.ev_cfg.default_timezone,
+            self.ev_cfg.default_duration_minutes,
+        )
+
+    async def _fetch_scheduled_event(
+        self, guild: discord.Guild, scheduled_id: Optional[int]
+    ) -> Optional[Any]:
+        if not scheduled_id:
+            return None
+        getter = getattr(guild, "get_scheduled_event", None)
+        if getter is not None:
+            try:
+                found = getter(scheduled_id)
+            except Exception:
+                found = None
+            if found is not None:
+                return found
+        fetcher = getattr(guild, "fetch_scheduled_event", None)
+        if fetcher is not None:
+            try:
+                return await fetcher(scheduled_id)
+            except Exception:
+                return None
+        return None
+
+    async def sync_native_event(
+        self, guild: discord.Guild, event: Dict[str, Any],
+        action: str = "upsert",
+    ) -> bool:
+        """Mirror a ClubHub event to a native Discord Scheduled Event.
+
+        Never raises: missing Manage Events permission, a past start time
+        or any API failure is logged and reported as False.
+        """
+        if not self.ev_cfg.native_scheduled_events:
+            return False
+        event_id = event["event_id"]
+        try:
+            existing = await self._fetch_scheduled_event(
+                guild, event.get("scheduled_event_id")
+            )
+            if action in ("cancel", "delete", "conclude"):
+                if existing is None:
+                    return False
+                if action == "cancel":
+                    try:
+                        await existing.cancel(
+                            reason=f"ClubHub event #{event_id} cancelled"
+                        )
+                    except Exception:
+                        await existing.delete(
+                            reason=f"ClubHub event #{event_id} cancelled"
+                        )
+                elif action == "conclude":
+                    status = getattr(existing, "status", None)
+                    if status == discord.EventStatus.active:
+                        await existing.end(
+                            reason=f"ClubHub event #{event_id} concluded"
+                        )
+                    else:
+                        await existing.delete(
+                            reason=f"ClubHub event #{event_id} concluded"
+                        )
+                    await self.db.set_event_scheduled_id(
+                        event_id, None, guild_id=guild.id
+                    )
+                else:
+                    await existing.delete(
+                        reason=f"ClubHub event #{event_id} deleted"
+                    )
+                    await self.db.set_event_scheduled_id(
+                        event_id, None, guild_id=guild.id
+                    )
+                return True
+
+            # upsert (publish / re-publish)
+            start = self.event_start(event)
+            if start is None:
+                logger.warning(
+                    "Event #%s has no parseable start; skipping native "
+                    "Scheduled Event sync.", event_id,
+                )
+                return False
+            if start <= datetime.now(timezone.utc):
+                logger.warning(
+                    "Event #%s starts in the past; Discord will not accept "
+                    "a Scheduled Event for it.", event_id,
+                )
+                return False
+            end = self.event_end(event) or (
+                start + timedelta(minutes=self.ev_cfg.default_duration_minutes)
+            )
+            if end <= start:
+                end = start + timedelta(
+                    minutes=self.ev_cfg.default_duration_minutes
+                )
+            kwargs: Dict[str, Any] = {
+                "name": str(event["title"])[:100],
+                "description": str(event.get("description") or "")[:1000],
+                "start_time": start,
+                "end_time": end,
+                "location": str(event.get("location") or "TBA")[:100],
+            }
+            if existing is not None:
+                await existing.edit(
+                    reason=f"ClubHub event #{event_id} updated", **kwargs
+                )
+                return True
+            created = await guild.create_scheduled_event(
+                entity_type=discord.EntityType.external,
+                privacy_level=discord.PrivacyLevel.guild_only,
+                reason=f"ClubHub event #{event_id} published",
+                **kwargs,
+            )
+            await self.db.set_event_scheduled_id(
+                event_id, created.id, guild_id=guild.id
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                "Native Scheduled Event sync (%s) failed for event #%s: %s "
+                "(bot needs the Manage Events permission)",
+                action, event_id, e,
+            )
+            return False
+
+    async def cancel_event_action(
+        self, guild: discord.Guild, event_id: int
+    ) -> Dict[str, Any]:
+        """Cancel an event everywhere (card, DB, native mirror)."""
+        event = await self.db.get_event_for_guild(event_id, guild.id)
+        if not event:
+            return {"success": False, "error": f"Event #{event_id} not found."}
+        await self.db.cancel_event(event_id, guild_id=guild.id)
+        if event.get("channel_id") and event.get("message_id"):
+            ch = guild.get_channel(event["channel_id"])
+            if isinstance(ch, discord.TextChannel):
+                try:
+                    msg = await ch.fetch_message(event["message_id"])
+                    if msg.embeds:
+                        embed = msg.embeds[0]
+                        embed.title = f"🛑 [CANCELLED] {event['title']}"
+                        embed.color = self.config.community.branding.error_color
+                        await msg.edit(embed=embed, view=None)
+                except Exception:
+                    pass
+        await self.sync_native_event(guild, event, action="cancel")
+        return {"success": True, "event": event}
+
+    # -- reminders -----------------------------------------------------------
+
+    def due_reminder_leads(
+        self, event: Dict[str, Any], now: datetime
+    ) -> List[int]:
+        """Lead times due right now. Only the most imminent due lead is
+        returned for sending; larger due leads are returned too so the
+        caller can claim-and-skip them (an event published 30 min before
+        start must not trigger both the 24h and 1h DMs)."""
+        if event.get("status") != "published":
+            return []
+        start = self.event_start(event)
+        if start is None or now >= start:
+            return []
+        due = [
+            lead for lead in self.ev_cfg.reminder_lead_times_minutes
+            if start - timedelta(minutes=lead) <= now
+        ]
+        return sorted(due, reverse=True)
+
+    async def _dm_user(self, user_id: int, **kwargs: Any) -> bool:
+        user = self.bot.get_user(user_id)
+        if user is None:
+            try:
+                user = await self.bot.fetch_user(user_id)
+            except Exception:
+                return False
+        try:
+            await user.send(**kwargs)
+            return True
+        except Exception as e:
+            logger.info("Could not DM user %s: %s", user_id, e)
+            return False
+
+    async def process_event_reminders(
+        self, now: Optional[datetime] = None
+    ) -> int:
+        """Send due pre-event DM reminders. Returns DMs sent."""
+        if not self.ev_cfg.reminders_enabled:
+            return 0
+        now = now or datetime.now(timezone.utc)
+        sent = 0
+        responses: Tuple[str, ...] = (
+            ("going", "maybe") if self.ev_cfg.remind_maybe_rsvps
+            else ("going",)
+        )
+        for event in await self.db.get_published_events():
+            leads = self.due_reminder_leads(event, now)
+            if not leads:
+                continue
+            send_lead, skip_leads = leads[-1], leads[:-1]
+            recipients = await self.db.get_event_rsvp_users(
+                event["event_id"], responses
+            )
+            start = self.event_start(event)
+            for recipient in recipients:
+                user_id = recipient["user_id"]
+                for lead in skip_leads:
+                    if await self.db.claim_event_reminder(
+                        event["event_id"], user_id, lead
+                    ):
+                        await self.db.finish_event_reminder(
+                            event["event_id"], user_id, lead, "skipped"
+                        )
+                if not await self.db.claim_event_reminder(
+                    event["event_id"], user_id, send_lead
+                ):
+                    continue
+                when = (
+                    f"<t:{int(start.timestamp())}:R>" if start else "soon"
+                )
+                checkin_note = (
+                    "\n✅ Check in at the event with the **Check In** button "
+                    "on the event card or the code word the organizer "
+                    "announces."
+                    if self.ev_cfg.checkin_enabled else ""
+                )
+                embed = discord.Embed(
+                    title=f"⏰ Reminder: {event['title']}",
+                    description=(
+                        f"Starts {when} ({event['event_time']})\n"
+                        f"📍 {event['location']}{checkin_note}"
+                    ),
+                    color=self.config.community.branding.color,
+                )
+                embed.set_footer(text=f"Event ID: {event['event_id']}")
+                ok = await self._dm_user(user_id, embed=embed)
+                await self.db.finish_event_reminder(
+                    event["event_id"], user_id, send_lead,
+                    "sent" if ok else "failed",
+                )
+                sent += 1 if ok else 0
+        return sent
+
+    # -- check-in ------------------------------------------------------------
+
+    async def open_checkin(
+        self, guild: discord.Guild, event_id: int,
+        code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        event = await self.db.get_event_for_guild(event_id, guild.id)
+        if not event:
+            return {"success": False, "error": f"Event #{event_id} not found."}
+        if event.get("status") != "published":
+            return {
+                "success": False,
+                "error": "Check-in can only open for a published event.",
+            }
+        if self.ev_cfg.checkin_code_enabled and not code:
+            alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+            code = "".join(secrets.choice(alphabet) for _ in range(5))
+        opened = await self.db.open_event_checkin(
+            event_id, code.upper() if code else None, guild_id=guild.id
+        )
+        if not opened:
+            return {"success": False, "error": "Could not open check-in."}
+        return {"success": True, "code": code.upper() if code else None}
+
+    def checkin_window_state(
+        self, event: Dict[str, Any], now: datetime
+    ) -> Tuple[bool, bool, str]:
+        """(allowed, is_late, reason) from the configured time window."""
+        start = self.event_start(event)
+        if start is None:
+            return True, False, ""
+        opens = start - timedelta(
+            minutes=self.ev_cfg.checkin_opens_minutes_before
+        )
+        if now < opens:
+            return False, False, (
+                f"Check-in opens <t:{int(opens.timestamp())}:R>."
+            )
+        closes = start + timedelta(
+            minutes=self.ev_cfg.checkin_closes_minutes_after_start
+        )
+        late = now > start + timedelta(minutes=self.ev_cfg.late_after_minutes)
+        if now > closes:
+            return False, late, "Check-in has closed for this event."
+        if late and not self.ev_cfg.allow_late_checkin:
+            return False, late, "Late check-in is not allowed for this event."
+        return True, late, ""
+
+    async def attempt_checkin(
+        self, guild: discord.Guild, user: Any, event_id: int,
+        method: str, code: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[bool, str]:
+        now = now or datetime.now(timezone.utc)
+        if not self.ev_cfg.checkin_enabled:
+            return False, "Check-in is disabled."
+        if method == "button" and not self.ev_cfg.checkin_button_enabled:
+            return False, "Button check-in is disabled; use the code word."
+        if method == "code" and not self.ev_cfg.checkin_code_enabled:
+            return False, "Code check-in is disabled; use the Check In button."
+        event = await self.db.get_event_for_guild(event_id, guild.id)
+        if not event:
+            return False, "Event not found on this server."
+        if event.get("status") != "published":
+            return False, "Check-in is only open for published events."
+        if not event.get("checkin_opened_at"):
+            return False, "The organizer has not opened check-in yet."
+        if event.get("checkin_closed_at"):
+            return False, "Check-in has been closed by the organizer."
+        if method == "code":
+            expected = str(event.get("checkin_code") or "").upper()
+            if not expected or (code or "").strip().upper() != expected:
+                return False, "That code word does not match this event."
+        allowed, late, reason = self.checkin_window_state(event, now)
+        if not allowed:
+            return False, reason
+        inserted = await self.db.record_attendance(
+            event_id, user.id, str(user.display_name), method,
+            late=late, guild_id=guild.id,
+        )
+        if not inserted:
+            return False, "You are already checked in ✅"
+        return True, (
+            f"Checked in to **{event['title']}**"
+            + (" (marked late)" if late else "") + " ✅"
+        )
+
+    # -- feedback ------------------------------------------------------------
+
+    async def send_feedback_prompts(
+        self, guild: discord.Guild, event: Dict[str, Any]
+    ) -> int:
+        """DM attendees a feedback prompt once. Returns prompts sent."""
+        if not self.ev_cfg.feedback_enabled:
+            return 0
+        claimed = await self.db.mark_event_feedback_prompted(
+            event["event_id"], guild_id=guild.id
+        )
+        if not claimed:
+            return 0
+        attendance = await self.db.get_event_attendance(event["event_id"])
+        if attendance:
+            user_ids = [row["user_id"] for row in attendance]
+        else:
+            going = await self.db.get_event_rsvp_users(
+                event["event_id"], ("going",)
+            )
+            user_ids = [row["user_id"] for row in going]
+        sent = 0
+        for user_id in user_ids:
+            if not await self.db.claim_feedback_prompt(
+                event["event_id"], user_id
+            ):
+                continue
+            embed = discord.Embed(
+                title=f"⭐ How was {event['title']}?",
+                description=(
+                    "Tap a star rating below, and add a comment if you "
+                    "like. You can change your answer while the feedback "
+                    f"window is open ({self.ev_cfg.feedback_window_days} "
+                    "days)."
+                    + (
+                        "\nComments are shown to organizers without your name."
+                        if self.ev_cfg.feedback_anonymous_comments else ""
+                    )
+                ),
+                color=self.config.community.branding.color,
+            )
+            embed.set_footer(text=f"Event ID: {event['event_id']}")
+            ok = await self._dm_user(
+                user_id, embed=embed, view=EventFeedbackView(self, event["event_id"])
+            )
+            sent += 1 if ok else 0
+        return sent
+
+    def feedback_window_open(
+        self, event: Dict[str, Any], now: Optional[datetime] = None
+    ) -> bool:
+        now = now or datetime.now(timezone.utc)
+        prompted = event.get("feedback_prompted_at")
+        if not prompted:
+            return True
+        try:
+            opened = datetime.fromisoformat(str(prompted))
+        except ValueError:
+            return True
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        return now <= opened + timedelta(days=self.ev_cfg.feedback_window_days)
+
+    async def submit_feedback(
+        self, guild_id: int, user: Any, event_id: int,
+        rating: Optional[int] = None, comment: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[bool, str]:
+        if not self.ev_cfg.feedback_enabled:
+            return False, "Feedback is disabled."
+        if rating is not None and not 1 <= rating <= 5:
+            return False, "Rating must be between 1 and 5."
+        event = await self.db.get_event_for_guild(event_id, guild_id)
+        if not event:
+            return False, "Event not found on this server."
+        if event.get("status") != "concluded":
+            return False, "Feedback opens after the event concludes."
+        if not self.feedback_window_open(event, now):
+            return False, "The feedback window for this event has closed."
+        await self.db.upsert_event_feedback(
+            event_id, user.id, str(user.display_name),
+            rating=rating, comment=comment,
+        )
+        return True, "Thanks! Your feedback was saved ⭐"
+
+    async def process_feedback_reminders(
+        self, now: Optional[datetime] = None
+    ) -> int:
+        """One gentle nudge (config-off by default) to non-responders."""
+        if not (self.ev_cfg.feedback_enabled
+                and self.ev_cfg.feedback_reminder_enabled):
+            return 0
+        now = now or datetime.now(timezone.utc)
+        sent = 0
+        for event in await self.db.get_concluded_events_for_feedback():
+            if not self.feedback_window_open(event, now):
+                continue
+            responded = {
+                row["user_id"]
+                for row in await self.db.get_event_feedback(event["event_id"])
+            }
+            for prompt in await self.db.get_feedback_prompts(event["event_id"]):
+                if prompt["user_id"] in responded or prompt.get("reminded_at"):
+                    continue
+                try:
+                    prompted = datetime.fromisoformat(str(prompt["prompted_at"]))
+                except ValueError:
+                    continue
+                if prompted.tzinfo is None:
+                    prompted = prompted.replace(tzinfo=timezone.utc)
+                if now < prompted + timedelta(days=2):
+                    continue
+                await self.db.mark_feedback_reminded(
+                    event["event_id"], prompt["user_id"]
+                )
+                embed = discord.Embed(
+                    title=f"⭐ Still time to rate {event['title']}",
+                    description="Tap a star below — it takes two seconds.",
+                    color=self.config.community.branding.color,
+                )
+                embed.set_footer(text=f"Event ID: {event['event_id']}")
+                ok = await self._dm_user(
+                    prompt["user_id"], embed=embed,
+                    view=EventFeedbackView(self, event["event_id"]),
+                )
+                sent += 1 if ok else 0
+        return sent
+
+    # -- summaries / calendar --------------------------------------------------
+
+    async def build_event_summary_embed(
+        self, event: Dict[str, Any],
+        guild: Optional[discord.Guild] = None,
+    ) -> discord.Embed:
+        event_id = event["event_id"]
+        rsvps = await self.db.get_event_rsvps_summary(event_id)
+        attendance = await self.db.get_event_attendance(event_id)
+        feedback = await self.db.get_event_feedback(event_id)
+        embed = discord.Embed(
+            title=f"Event Summary: {event['title']} (#{event_id})",
+            description=(
+                f"Status: **{event.get('status', 'unknown').capitalize()}**"
+                f" | 🕒 {event['event_time']}\n📍 {event['location']}"
+            ),
+            color=self.config.community.branding.color,
+        )
+        for label, key in (("Going", "going"), ("Maybe", "maybe"),
+                           ("Can't Attend", "cant_attend")):
+            names = rsvps[key]
+            embed.add_field(
+                name=f"{label} ({len(names)})",
+                value=("\n".join(f"• {u}" for u in names[:20])
+                       if names else "None"),
+                inline=False,
+            )
+        if guild is not None and event.get("scheduled_event_id"):
+            scheduled = guild.get_scheduled_event(
+                event["scheduled_event_id"]
+            ) if hasattr(guild, "get_scheduled_event") else None
+            count = getattr(scheduled, "user_count", None)
+            if count is not None:
+                embed.add_field(
+                    name="Discord Scheduled Event",
+                    value=f"Interested: {count} (ClubHub RSVP stays "
+                          "the source of truth)",
+                    inline=False,
+                )
+        going_users = await self.db.get_event_rsvp_users(event_id, ("going",))
+        attended_ids = {row["user_id"] for row in attendance}
+        no_shows = [r["user_name"] for r in going_users
+                    if r["user_id"] not in attended_ids]
+        embed.add_field(
+            name=f"Checked In ({len(attendance)})",
+            value=(
+                "\n".join(
+                    f"• {row['user_name']}"
+                    + (" (late)" if row.get("late") else "")
+                    for row in attendance[:20]
+                ) if attendance else "No check-ins recorded"
+            ),
+            inline=False,
+        )
+        if attendance or going_users:
+            embed.add_field(
+                name=f"No-shows ({len(no_shows)})",
+                value=("\n".join(f"• {u}" for u in no_shows[:20])
+                       if no_shows else "None 🎉"),
+                inline=False,
+            )
+        ratings = [r["rating"] for r in feedback if r.get("rating")]
+        prompts = await self.db.get_feedback_prompts(event_id)
+        if feedback or prompts:
+            average = (
+                f"{sum(ratings) / len(ratings):.2f} ⭐"
+                if ratings else "no ratings yet"
+            )
+            rate = (
+                f"{len(feedback)}/{len(prompts)} prompted"
+                if prompts else f"{len(feedback)} responses"
+            )
+            comments = []
+            for row in feedback:
+                if row.get("comment"):
+                    who = (
+                        "" if self.ev_cfg.feedback_anonymous_comments
+                        else f"{row['user_name']}: "
+                    )
+                    stars = f"{row['rating']}⭐ " if row.get("rating") else ""
+                    comments.append(f"• {stars}{who}{row['comment']}")
+            embed.add_field(
+                name="Feedback",
+                value=(
+                    f"Average: **{average}** | Responses: {rate}\n"
+                    + ("\n".join(comments[:15]) if comments
+                       else "No comments")
+                )[:1024],
+                inline=False,
+            )
+        return embed
+
+    def calendar_payload(
+        self, event: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """(.ics text, Google Calendar URL); either may be None."""
+        if not self.ev_cfg.calendar_enabled:
+            return None, None
+        ics = build_ics(
+            event, self.ev_cfg.default_timezone,
+            self.ev_cfg.default_duration_minutes,
+        )
+        url = google_calendar_url(
+            event, self.ev_cfg.default_timezone,
+            self.ev_cfg.default_duration_minutes,
+        )
+        return ics, url
+
+    @tasks.loop(minutes=5)
+    async def event_worker(self) -> None:
+        try:
+            await self.process_event_reminders()
+            await self.process_feedback_reminders()
+        except Exception:
+            logger.exception("Event reminder/feedback worker failed")
+
+    @event_worker.before_loop
+    async def before_event_worker(self) -> None:
+        await self.bot.wait_until_ready()
+
+
+    # =========================================================================
     # Organizer Commands
     # =========================================================================
 
@@ -1221,7 +2116,7 @@ class EventsCog(commands.Cog, name="Events"):
         self, guild: discord.Guild, event_id: int
     ) -> Dict[str, Any]:
         """Publish an event draft to the community events channel with interactive RSVP controls."""
-        event = await self.db.get_event(event_id)
+        event = await self.db.get_event_for_guild(event_id, guild.id)
         if not event:
             return {"success": False, "error": f"Event #{event_id} not found."}
 
@@ -1246,12 +2141,21 @@ class EventsCog(commands.Cog, name="Events"):
             value="*No RSVPs yet. Click below to participate!*",
             inline=False,
         )
+        _ics, gcal_url = self.calendar_payload(event)
+        if gcal_url:
+            embed.add_field(
+                name="🗓️ Add to Calendar",
+                value=f"[Google Calendar]({gcal_url}) or tap **Add to Calendar** below for an .ics file.",
+                inline=False,
+            )
         embed.set_footer(text=f"Event ID: {event_id} | RSVP Status: Active")
 
         view = EventRsvpView(self, event_id)
         msg = await events_ch.send(embed=embed, view=view)
 
-        await self.db.publish_event(event_id, channel_id=events_ch.id, message_id=msg.id)
+        await self.db.publish_event(event_id, channel_id=events_ch.id, message_id=msg.id, guild_id=guild.id)
+        published = await self.db.get_event_for_guild(event_id, guild.id) or event
+        await self.sync_native_event(guild, published, action="upsert")
         return {
             "success": True,
             "channel_mention": events_ch.mention,
@@ -1316,13 +2220,17 @@ class EventsCog(commands.Cog, name="Events"):
             return
 
         parts = [p.strip() for p in details.split("|")]
+        unix_ts = None
         if len(parts) >= 5:
             title = parts[0]
             date_str = parts[1]
             time_str = parts[2]
             location = parts[3]
             desc = parts[4] if parts[4] else "Join us for this community event!"
-            is_valid, formatted_time, _, err_msg = parse_and_validate_calendar_event(date_str, time_str)
+            is_valid, formatted_time, unix_ts, err_msg = parse_and_validate_calendar_event(
+                date_str, time_str,
+                default_tz=self.config.events.default_timezone,
+            )
             if not is_valid:
                 await ctx.send(err_msg or "⚠️ Invalid date/time format.")
                 return
@@ -1333,8 +2241,12 @@ class EventsCog(commands.Cog, name="Events"):
             location = parts[2]
             desc = parts[3] if len(parts) > 3 else "Join us for this community event!"
             dt_parts = date_time_raw.split(maxsplit=1)
+            unix_ts = None
             if len(dt_parts) == 2:
-                is_valid, formatted_time, _, _ = parse_and_validate_calendar_event(dt_parts[0], dt_parts[1])
+                is_valid, formatted_time, unix_ts, _ = parse_and_validate_calendar_event(
+                    dt_parts[0], dt_parts[1],
+                    default_tz=self.config.events.default_timezone,
+                )
                 event_time = formatted_time if is_valid else date_time_raw
             else:
                 event_time = date_time_raw
@@ -1356,6 +2268,10 @@ class EventsCog(commands.Cog, name="Events"):
             location=location,
             audience="public",
             status="draft",
+            starts_at=(
+                datetime.fromtimestamp(unix_ts, tz=timezone.utc).isoformat()
+                if unix_ts else None
+            ),
         )
 
         embed = discord.Embed(
@@ -1431,7 +2347,7 @@ class EventsCog(commands.Cog, name="Events"):
 
         assert ctx.guild is not None
         if event_id is not None:
-            event = await self.db.get_event(event_id)
+            event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
             if not event:
                 await ctx.send(f"⚠️ Event #{event_id} not found.")
                 return
@@ -1462,24 +2378,15 @@ class EventsCog(commands.Cog, name="Events"):
             await ctx.send("⛔ Only Administrators and the Event Management team may cancel community events.")
             return
 
-        event = await self.db.get_event(event_id)
+        if not ctx.guild:
+            await ctx.send("This command can only be used in a server.")
+            return
+        event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
         if not event:
             await ctx.send(f"Event #{event_id} not found.")
             return
 
-        await self.db.cancel_event(event_id)
-        if event.get("channel_id") and event.get("message_id") and ctx.guild:
-            ch = ctx.guild.get_channel(event["channel_id"])
-            if isinstance(ch, discord.TextChannel):
-                try:
-                    msg = await ch.fetch_message(event["message_id"])
-                    if msg.embeds:
-                        embed = msg.embeds[0]
-                        embed.title = f"🛑 [CANCELLED] {event['title']}"
-                        embed.color = self.config.community.branding.error_color
-                        await msg.edit(embed=embed, view=None)
-                except Exception:
-                    pass
+        await self.cancel_event_action(ctx.guild, event_id)
 
         await ctx.send(f"🛑 Event #{event_id} (`{event['title']}`) has been cancelled.")
 
@@ -1519,33 +2426,15 @@ class EventsCog(commands.Cog, name="Events"):
             await ctx.send("⛔ Only Administrators and the Event Management team may view event summaries.")
             return
 
-        event = await self.db.get_event(event_id)
+        if not ctx.guild:
+            await ctx.send("This command can only be used in a server.")
+            return
+        event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
         if not event:
             await ctx.send(f"Event #{event_id} not found.")
             return
 
-        rsvps = await self.db.get_event_rsvps_summary(event_id)
-        embed = discord.Embed(
-            title=f"RSVP Summary: {event['title']} (#{event_id})",
-            description=f"Status: **{event.get('status', 'unknown').capitalize()}** | 🕒 {event['event_time']}\n📍 {event['location']}",
-            color=self.config.community.branding.color,
-        )
-        embed.add_field(
-            name=f"Going ({len(rsvps['going'])})",
-            value="\n".join(f"• {u}" for u in rsvps["going"]) if rsvps["going"] else "None",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Maybe ({len(rsvps['maybe'])})",
-            value="\n".join(f"• {u}" for u in rsvps["maybe"]) if rsvps["maybe"] else "None",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Can't Attend ({len(rsvps['cant_attend'])})",
-            value="\n".join(f"• {u}" for u in rsvps["cant_attend"]) if rsvps["cant_attend"] else "None",
-            inline=False,
-        )
-        await ctx.send(embed=embed)
+        await ctx.send(embed=await self.build_event_summary_embed(event, ctx.guild))
 
     @commands.command(name="post_event_panel")
     async def post_event_panel_cmd(
@@ -1783,7 +2672,7 @@ class EventsCog(commands.Cog, name="Events"):
 
         assert interaction.guild is not None
         if event_id is not None:
-            event = await self.db.get_event(event_id)
+            event = await self.db.get_event_for_guild(event_id, interaction.guild.id)
             if not event:
                 await interaction.response.send_message(f"⚠️ Event #{event_id} not found.", ephemeral=True)
                 return
@@ -1824,33 +2713,214 @@ class EventsCog(commands.Cog, name="Events"):
             )
             return
 
-        event = await self.db.get_event(event_id)
+        if not interaction.guild:
+            await interaction.response.send_message("This can only be used in a server.", ephemeral=True)
+            return
+        event = await self.db.get_event_for_guild(event_id, interaction.guild.id)
         if not event:
             await interaction.response.send_message(f"Event #{event_id} not found.", ephemeral=True)
             return
 
-        rsvps = await self.db.get_event_rsvps_summary(event_id)
-        embed = discord.Embed(
-            title=f"RSVP Summary: {event['title']} (#{event_id})",
-            description=f"Status: **{event.get('status', 'unknown').capitalize()}** | 🕒 {event['event_time']}\n📍 {event['location']}",
-            color=self.config.community.branding.color,
+        await interaction.response.send_message(
+            embed=await self.build_event_summary_embed(event, interaction.guild),
+            ephemeral=True,
         )
-        embed.add_field(
-            name=f"Going ({len(rsvps['going'])})",
-            value="\n".join(f"• {u}" for u in rsvps["going"]) if rsvps["going"] else "None",
-            inline=False,
+
+
+    @event_group.command(name="open_checkin")
+    async def open_checkin_cmd(
+        self, ctx: commands.Context, event_id: int,
+        code: Optional[str] = None,
+    ) -> None:
+        """Open attendance check-in (organizer); announces code privately."""
+        if not self.is_user_organizer(ctx.author):
+            await ctx.send("⛔ Only organizers may open check-in.")
+            return
+        assert ctx.guild is not None
+        result = await self.open_checkin(ctx.guild, event_id, code)
+        if result["success"]:
+            code_text = (
+                f" Code word: **{result['code']}** — announce it at the "
+                "venue; members use **Code Check-In** or "
+                f"`!event checkin {event_id} <code>`."
+                if result.get("code") else ""
+            )
+            await ctx.send(
+                f"🎟️ Check-in open for event #{event_id}. Members can tap "
+                f"**Check In** on the event card.{code_text}"
+            )
+        else:
+            await ctx.send(f"⚠️ {result['error']}")
+
+    @event_group.command(name="close_checkin")
+    async def close_checkin_cmd(
+        self, ctx: commands.Context, event_id: int
+    ) -> None:
+        if not self.is_user_organizer(ctx.author):
+            await ctx.send("⛔ Only organizers may close check-in.")
+            return
+        assert ctx.guild is not None
+        event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
+        if not event:
+            await ctx.send(f"⚠️ Event #{event_id} not found.")
+            return
+        await self.db.close_event_checkin(event_id, guild_id=ctx.guild.id)
+        attendance = await self.db.get_event_attendance(event_id)
+        await ctx.send(
+            f"🎟️ Check-in closed for event #{event_id}: "
+            f"{len(attendance)} checked in."
         )
-        embed.add_field(
-            name=f"Maybe ({len(rsvps['maybe'])})",
-            value="\n".join(f"• {u}" for u in rsvps["maybe"]) if rsvps["maybe"] else "None",
-            inline=False,
+
+    @event_group.command(name="checkin")
+    async def checkin_cmd(
+        self, ctx: commands.Context, event_id: int, code: str
+    ) -> None:
+        """Check in with the organizer's code word."""
+        assert ctx.guild is not None
+        ok, message = await self.attempt_checkin(
+            ctx.guild, ctx.author, event_id, method="code", code=code
         )
-        embed.add_field(
-            name=f"Can't Attend ({len(rsvps['cant_attend'])})",
-            value="\n".join(f"• {u}" for u in rsvps["cant_attend"]) if rsvps["cant_attend"] else "None",
-            inline=False,
+        await ctx.send(("✅ " if ok else "⚠️ ") + message)
+
+    @event_group.command(name="calendar")
+    async def calendar_cmd(
+        self, ctx: commands.Context, event_id: int
+    ) -> None:
+        """Get the .ics file + Google Calendar link for an event."""
+        assert ctx.guild is not None
+        event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
+        if not event:
+            await ctx.send(f"⚠️ Event #{event_id} not found.")
+            return
+        ics, url = self.calendar_payload(event)
+        if not ics and not url:
+            await ctx.send(
+                "⚠️ Calendar export unavailable (no parseable start time)."
+            )
+            return
+        file = (
+            discord.File(io.BytesIO(ics.encode("utf-8")),
+                         filename=f"clubhub-event-{event_id}.ics")
+            if ics else None
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await ctx.send(
+            f"🗓️ **{event['title']}**\nGoogle Calendar: {url}", file=file
+        )
+
+    @event_group.command(name="feedback")
+    async def feedback_cmd(
+        self, ctx: commands.Context, event_id: int
+    ) -> None:
+        """Organizer feedback + attendance summary for an event."""
+        if not self.is_user_organizer(ctx.author):
+            await ctx.send("⛔ Only organizers may view feedback summaries.")
+            return
+        assert ctx.guild is not None
+        event = await self.db.get_event_for_guild(event_id, ctx.guild.id)
+        if not event:
+            await ctx.send(f"⚠️ Event #{event_id} not found.")
+            return
+        await ctx.send(
+            embed=await self.build_event_summary_embed(event, ctx.guild)
+        )
+
+    @commands.command(name="event_calendar")
+    async def event_calendar_standalone_cmd(
+        self, ctx: commands.Context, event_id: int
+    ) -> None:
+        await self.calendar_cmd(ctx, event_id=event_id)
+
+    @app_commands.command(
+        name="event_calendar",
+        description="Get the .ics file + Google Calendar link for an event",
+    )
+    @app_commands.describe(event_id="Numeric ID of the event")
+    async def event_calendar_slash(
+        self, interaction: discord.Interaction, event_id: int
+    ) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "This can only be used in a server.", ephemeral=True
+            )
+            return
+        event = await self.db.get_event_for_guild(
+            event_id, interaction.guild.id
+        )
+        if not event:
+            await interaction.response.send_message(
+                f"Event #{event_id} not found.", ephemeral=True
+            )
+            return
+        ics, url = self.calendar_payload(event)
+        if not ics and not url:
+            await interaction.response.send_message(
+                "Calendar export unavailable for this event.",
+                ephemeral=True,
+            )
+            return
+        file = (
+            discord.File(io.BytesIO(ics.encode("utf-8")),
+                         filename=f"clubhub-event-{event_id}.ics")
+            if ics else None
+        )
+        await interaction.response.send_message(
+            f"🗓️ **{event['title']}**\nGoogle Calendar: {url}",
+            file=file, ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="event_checkin",
+        description="Check in to an event (code word optional)",
+    )
+    @app_commands.describe(
+        event_id="Numeric ID of the event",
+        code="Code word announced by the organizer (optional)",
+    )
+    async def event_checkin_slash(
+        self, interaction: discord.Interaction, event_id: int,
+        code: Optional[str] = None,
+    ) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "This can only be used in a server.", ephemeral=True
+            )
+            return
+        ok, message = await self.attempt_checkin(
+            interaction.guild, interaction.user, event_id,
+            method="code" if code else "button", code=code,
+        )
+        await interaction.response.send_message(
+            ("✅ " if ok else "⚠️ ") + message, ephemeral=True
+        )
+
+    @app_commands.command(
+        name="event_open_checkin",
+        description="Open attendance check-in for a published event",
+    )
+    @app_commands.describe(event_id="Numeric ID of the event")
+    async def event_open_checkin_slash(
+        self, interaction: discord.Interaction, event_id: int
+    ) -> None:
+        if not self.is_user_organizer(interaction.user):
+            await interaction.response.send_message(
+                "⛔ Only organizers may open check-in.", ephemeral=True
+            )
+            return
+        assert interaction.guild is not None
+        result = await self.open_checkin(interaction.guild, event_id)
+        if result["success"]:
+            code_text = (
+                f" Code word: **{result['code']}**"
+                if result.get("code") else ""
+            )
+            await interaction.response.send_message(
+                f"🎟️ Check-in open for event #{event_id}.{code_text}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"⚠️ {result['error']}", ephemeral=True
+            )
 
 
 async def setup(bot: ClubHubBot) -> None:

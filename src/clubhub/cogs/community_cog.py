@@ -16,14 +16,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger("clubhub.community")
 
 
+MAX_REMINDER_SECONDS = 365 * 86400  # cap: 1 year
+
+
 def parse_duration_to_seconds(time_str: str) -> Optional[int]:
-    """Parse time strings like '10m', '2h', '1d', '30s' into seconds."""
-    match = re.match(r"^(\d+)([smhd])$", time_str.lower().strip())
+    """Parse time strings like '10m', '2h', '1d', '30s' into seconds.
+
+    Returns None for invalid input or durations over MAX_REMINDER_SECONDS
+    (an uncapped value overflows timedelta / lands in absurd years).
+    """
+    match = re.match(r"^(\d{1,9})([smhd])$", time_str.lower().strip())
     if not match:
         return None
     val, unit = int(match.group(1)), match.group(2)
     multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    return val * multipliers[unit]
+    seconds = val * multipliers[unit]
+    if seconds <= 0 or seconds > MAX_REMINDER_SECONDS:
+        return None
+    return seconds
 
 
 class CommunityCog(commands.Cog, name="Community"):
@@ -53,7 +63,8 @@ class CommunityCog(commands.Cog, name="Community"):
     # =========================================================================
 
     async def send_welcome_greeting(
-        self, member: discord.Member, target_channel: Optional[discord.TextChannel] = None
+        self, member: discord.Member, target_channel: Optional[discord.TextChannel] = None,
+        view: Optional[discord.ui.View] = None,
     ) -> tuple[bool, Optional[str]]:
         """Render and dispatch the welcome greeting embed to a target channel."""
         welcome_cfg = self.config.welcome
@@ -92,7 +103,7 @@ class CommunityCog(commands.Cog, name="Community"):
             embed.set_thumbnail(url=member.display_avatar.url)
 
         try:
-            await welcome_ch.send(content=member.mention, embed=embed)
+            await welcome_ch.send(content=member.mention, embed=embed, view=view)
             return True, None
         except Exception as e:
             logger.warning(f"Could not send welcome message: {e}")
@@ -100,7 +111,15 @@ class CommunityCog(commands.Cog, name="Community"):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        """Greet new members and provide links to community orientation channels."""
+        """Greet new members and provide links to community orientation channels.
+
+        When onboarding (Phase 2) is enabled it owns the join flow — auto
+        general-member role + this greeting with the interest picker — so
+        this listener steps aside to avoid a duplicate welcome."""
+        if getattr(self.config, "onboarding", None) is not None \
+                and self.config.onboarding.enabled \
+                and self.bot.get_cog("Onboarding") is not None:
+            return
         if not self.config.welcome.enabled:
             return
         await self.send_welcome_greeting(member)
@@ -187,7 +206,7 @@ class CommunityCog(commands.Cog, name="Community"):
         """Set a personal reminder. Example: !remindme 30m Review project notes"""
         secs = parse_duration_to_seconds(duration)
         if not secs or secs <= 0:
-            await ctx.send("⚠️ Invalid duration format. Examples: `10m`, `2h`, `1d`.")
+            await ctx.send("⚠️ Invalid duration. Examples: `10m`, `2h`, `1d` (max 365d).")
             return
 
         due_time = datetime.now(timezone.utc) + timedelta(seconds=secs)
@@ -220,7 +239,7 @@ class CommunityCog(commands.Cog, name="Community"):
 
         secs = parse_duration_to_seconds(duration)
         if not secs or secs <= 0:
-            await ctx.send("⚠️ Invalid duration format. Examples: `15m`, `1h`.")
+            await ctx.send("⚠️ Invalid duration. Examples: `15m`, `1h` (max 365d).")
             return
 
         due_time = datetime.now(timezone.utc) + timedelta(seconds=secs)
@@ -246,6 +265,7 @@ class CommunityCog(commands.Cog, name="Community"):
             msg_text = rem["message"]
             is_activity = bool(rem["is_activity"])
 
+            delivered = False
             channel = self.bot.get_channel(channel_id)
             if channel and isinstance(channel, discord.TextChannel):
                 try:
@@ -256,6 +276,7 @@ class CommunityCog(commands.Cog, name="Community"):
                         timestamp=datetime.now(timezone.utc),
                     )
                     await channel.send(content=prefix, embed=embed)
+                    delivered = True
                 except Exception as e:
                     logger.warning(f"Could not send reminder #{rem_id} to channel {channel_id}: {e}")
             else:
@@ -264,10 +285,16 @@ class CommunityCog(commands.Cog, name="Community"):
                 if user:
                     try:
                         await user.send(f"⏰ **Reminder:** {msg_text}")
+                        delivered = True
                     except Exception:
                         pass
 
-            await self.db.mark_reminder_delivered(rem_id)
+            # Only mark delivered on success; failures retry on later passes
+            # up to the attempts cap in get_due_reminders (5), then stop.
+            if delivered:
+                await self.db.mark_reminder_delivered(rem_id)
+            else:
+                await self.db.mark_reminder_attempt_failed(rem_id)
 
     @reminder_worker.before_loop
     async def before_reminder_worker(self) -> None:

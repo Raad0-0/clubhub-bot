@@ -124,10 +124,148 @@ welcome:
     
     Need help? Visit {support_panel_mention} to request assistance.
 
-# Events & Reminders
+# Events & Reminders (Phase 3 events-complete — all keys optional;
+# defaults shown). ClubHub RSVP is the source of truth; the native
+# Discord Scheduled Event is a mirror (bot role needs Manage Events).
 events:
-  default_timezone: "UTC"
+  default_timezone: "Asia/Dhaka"
   allow_member_questions: true
-  reminder_lead_times_minutes:
+  reminders_enabled: true        # pre-event DMs to Going RSVPs
+  reminder_lead_times_minutes:   # 24h and 1h before start
+    - 1440
     - 60
-    - 15
+  remind_maybe_rsvps: false
+  native_scheduled_events: true  # mirror to Discord Events tab
+  default_duration_minutes: 120  # when no end time is known
+  checkin_enabled: true          # attendance check-in
+  checkin_button_enabled: true   # tap Check In on the event card
+  checkin_code_enabled: true     # organizer code word
+  checkin_opens_minutes_before: 60
+  checkin_closes_minutes_after_start: 180
+  allow_late_checkin: true
+  late_after_minutes: 30         # flagged late after start + this
+  feedback_enabled: true         # 1-5 stars + comment after conclude
+  feedback_window_days: 7
+  feedback_anonymous_comments: true  # comments shown without names
+  feedback_reminder_enabled: false   # one gentle nudge to non-responders
+  calendar_enabled: true         # .ics file + Google Calendar link
+
+# Anti-Spam (Phase 1) — all keys optional; defaults shown.
+# Scam/MrBeast filter, mention-spam limits, raid slowmode, repeat-offender
+# escalation (delete -> timeouts -> ban-button alert in bot-log channel).
+# Admin roles are always exempt; exempt_roles adds to that.
+anti_spam:
+  enabled: true
+  exempt_roles:
+    - "Committee"
+  core_roles:          # may use ban button + !antispam commands (with Admin)
+    - "Core Committee"
+  extra_scam_patterns: []   # extra case-insensitive regexes, need a link too
+  blocked_domains: []       # extra always-scam domains
+  # allowed_domains: [...]  # never-scam domains (github/youtube/etc. default)
+  mention_limit: 5
+  new_account_days: 7
+  new_account_mention_limit: 3
+  raid_join_limit: 8        # joins inside the window trigger raid mode
+  raid_window_seconds: 60
+  raid_slowmode_seconds: 10
+  raid_duration_minutes: 10
+  timeout_minutes: [10, 60, 1440]  # offense 2, 3, 4+ (offense 1 = delete)
+  alert_threshold: 3        # ban-button alert from this offense count
+  offense_decay_days: 30
+
+# Onboarding (Phase 2) — all keys optional; defaults shown.
+# Joining = general member (auto-role, NO application/approval). New members
+# get a friendly welcome + interest picker; committee sees interest analytics
+# for event planning. Promotion to Committee stays manual.
+onboarding:
+  enabled: true
+  general_member_role: "Members"   # auto-assigned on join
+  interests:                       # picker options (keep <= 10-25)
+    - "App Dev"
+    - "Web Dev"
+    - "AI/ML"
+    - "Design"
+    - "UI/UX"
+    - "Competitive Programming"
+    - "Robotics"
+    - "Game Dev"
+    - "Cybersecurity"
+    - "Data Science"
+  # interest_roles: {App Dev: "App Dev"}  # role assigned if it exists;
+  # default is a same-named role; set {} to store interests only.
+  committee_role: "Committee"
+  core_roles: ["Core Committee"]
+  team_roles:                      # Committee-only self-assign
+    - "Culture & Content"
+    - "Media & Communication"
+    - "Public Relations"
+    - "Student Development & Innovation Unit"
+    - "Photography"
+    - "Graphics"
+  # Admin/HR/Core Committee/Committee/Club-Bot can NEVER be self-assigned,
+  # even if listed above. Support/Event Management only if listed here:
+  privileged_team_roles_allowed: []
+  celebrations_enabled: true       # opt-in birthdays + join anniversaries
+  celebration_channel: "announcements"
+  timezone: "Asia/Dhaka"
+
+operations:                        # Phase 4 club operations
+  enabled: true
+  committee_role: "Committee"
+  core_roles: ["Core Committee"]   # approve announcements, view budget
+  timezone: "Asia/Dhaka"
+  meeting_notes_channel: "meeting-notes"   # minutes + action items
+  task_overdue_nudge_enabled: true # daily DM, once per task per day
+  # task_summary_channel: "task-management"  # optional overdue summary
+  election_eligible_role: "Committee"      # who may vote in elections
+  election_allow_vote_change: true
+  poll_allow_vote_change: true
+  # Announcement approval is OPTIONAL and OFF by default: Core/HR/Event
+  # Management post directly and @everyone is controlled by Discord role
+  # permissions. Enable only if draft review is wanted; then create the
+  # private approval channel (Core/Admin only). Missing = drafter told.
+  announcement_approval_enabled: false
+  announcement_approval_channel: "announcement-approval"
+  announcement_default_target: "announcements"
+  announcement_allow_self_approval: true   # any Core member may approve
+  budget_categories:               # BDT log; amounts stored as paisa
+    - "Event"
+    - "Equipment"
+    - "Food"
+    - "Transport"
+    - "Printing"
+    - "Sponsorship"
+    - "Membership"
+    - "Other"
+  booking_reminder_minutes: 60     # DM before a booking starts
+
+support:                           # Phase 5 support + dashboard
+  enabled: true
+  committee_role: "Committee"      # may view !dashboard
+  core_roles: ["Core Committee"]   # dashboard budget section, sensitive data
+  timezone: "Asia/Dhaka"
+  # Transcripts: plain-text .txt posted on ticket closure. Create both
+  # channels PRIVATE in Discord: ticket-archive (Support/Core/Admin/bot),
+  # private-ticket-archive (HR/Admin/bot ONLY — sensitive tickets).
+  # Missing channel = closure still works, transcript kept in DB and
+  # re-exportable with !transcript <id>.
+  transcripts_enabled: true
+  archive_channel: "ticket-archive"
+  private_archive_channel: "private-ticket-archive"
+  transcript_max_messages: 1000
+  transcript_retention_days: 0     # 0 = keep forever; >0 purges old ones
+  # Satisfaction: DM requester on close, 1-5 stars + optional comment.
+  satisfaction_enabled: true
+  satisfaction_window_days: 7      # rating changeable for this long
+  # Escalation: unanswered tickets ping Support (HR if sensitive) in
+  # the review channel after the threshold, then every repeat interval.
+  escalation_enabled: true
+  escalation_threshold_hours: 12
+  escalation_repeat_hours: 24
+  escalation_check_minutes: 15
+  escalation_ping_role: true
+  # Committee dashboard (!dashboard / /dashboard).
+  dashboard_enabled: true
+  dashboard_inactive_days: 60      # joined longer ago + no recorded activity
+  dashboard_inactive_limit: 10

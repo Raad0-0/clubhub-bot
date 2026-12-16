@@ -19,7 +19,10 @@ class ClubHubBot(commands.Bot):
 
     def __init__(self, config: AppConfig):
         self.config = config
-        self.db = DatabaseManager(db_path=config.database_path)
+        self.db = DatabaseManager(
+            db_path=config.database_path,
+            one_ticket_per_member=config.tickets.one_ticket_per_member,
+        )
         self.sheets = GoogleSheetsService(config=config.sheets_reporting, db=self.db)
 
         intents = discord.Intents.default()
@@ -45,6 +48,10 @@ class ClubHubBot(commands.Bot):
             "clubhub.cogs.events_cog",
             "clubhub.cogs.community_cog",
             "clubhub.cogs.admin_cog",
+            "clubhub.cogs.antispam_cog",
+            "clubhub.cogs.onboarding_cog",
+            "clubhub.cogs.operations_cog",
+            "clubhub.cogs.support_cog",
         ]
 
         for ext in initial_extensions:
@@ -64,9 +71,12 @@ class ClubHubBot(commands.Bot):
         )
         from clubhub.cogs.events_cog import (
             EventCreateLaunchView,
+            EventFeedbackView,
             EventQuestionNotifyView,
             EventRsvpView,
         )
+
+        from clubhub.cogs.antispam_cog import AntiSpamBanView
 
         ticket_cog = self.get_cog("Tickets")
         events_cog = self.get_cog("Events")
@@ -79,6 +89,40 @@ class ClubHubBot(commands.Bot):
         self.add_view(EventRsvpView(events_cog))  # type: ignore
         self.add_view(EventQuestionNotifyView(events_cog))  # type: ignore
         self.add_view(EventCreateLaunchView(events_cog))  # type: ignore
+        self.add_view(EventFeedbackView(events_cog))  # type: ignore
+        antispam_cog = self.get_cog("AntiSpam")
+        if antispam_cog is not None:
+            self.add_view(AntiSpamBanView(antispam_cog))  # type: ignore
+
+        from clubhub.cogs.onboarding_cog import (
+            InterestPickerView,
+            OnboardingPanelView,
+        )
+
+        onboarding_cog = self.get_cog("Onboarding")
+        if onboarding_cog is not None:
+            self.add_view(InterestPickerView(onboarding_cog))  # type: ignore
+            self.add_view(OnboardingPanelView(onboarding_cog))  # type: ignore
+
+        from clubhub.cogs.operations_cog import (
+            AnnouncementView,
+            MeetingView,
+            PollView,
+            TaskView,
+        )
+
+        operations_cog = self.get_cog("Operations")
+        if operations_cog is not None:
+            self.add_view(MeetingView(operations_cog))  # type: ignore
+            self.add_view(TaskView(operations_cog))  # type: ignore
+            self.add_view(PollView(operations_cog))  # type: ignore
+            self.add_view(AnnouncementView(operations_cog))  # type: ignore
+
+        from clubhub.cogs.support_cog import SatisfactionView
+
+        support_cog = self.get_cog("Support")
+        if support_cog is not None:
+            self.add_view(SatisfactionView(support_cog))  # type: ignore
 
         logger.info("Persistent views successfully registered.")
 
@@ -88,6 +132,8 @@ class ClubHubBot(commands.Bot):
         logger.info(f"Connected to {len(self.guilds)} guild(s).")
 
         # Perform startup reconciliation for active tickets
+        from clubhub.cogs.antispam_cog import AntiSpamBanView
+
         ticket_cog = self.get_cog("Tickets")
         if ticket_cog and hasattr(ticket_cog, "reconcile_tickets_on_startup"):
             await ticket_cog.reconcile_tickets_on_startup()

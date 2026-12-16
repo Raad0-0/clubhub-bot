@@ -17,7 +17,7 @@ import discord
 
 from clubhub.bot import ClubHubBot
 from clubhub.config import AppConfig, load_config
-from clubhub.web_health import start_web_server, stop_web_server
+from clubhub.web_health import start_keepalive, start_web_server, stop_web_server
 
 
 def setup_logging(log_level: str = "INFO") -> None:
@@ -37,6 +37,7 @@ async def run_bot_with_web_server(config: AppConfig) -> None:
     host = "0.0.0.0"
 
     web_runner = await start_web_server(host=host, port=port)
+    keepalive_task = start_keepalive()
 
     try:
         backoff = 60
@@ -61,18 +62,30 @@ async def run_bot_with_web_server(config: AppConfig) -> None:
                     raise
     finally:
         logging.info("Initiating graceful shutdown of web server and bot...")
+        if keepalive_task is not None:
+            keepalive_task.cancel()
         await stop_web_server(web_runner)
 
 
 def main() -> None:
     """Run the ClubHub Discord bot with concurrent HTTP health server."""
-    config_file = "config.yaml"
+    # CONFIG_PATH (documented in .env.example) wins; otherwise config.yaml,
+    # falling back to the tracked example so a fresh clone still starts.
+    # Load .env first so CONFIG_PATH set there is honored too.
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    config_file = os.environ.get("CONFIG_PATH") or "config.yaml"
     if not Path(config_file).exists() and Path("config.example.yaml").exists():
         config_file = "config.example.yaml"
 
     try:
         config = load_config(config_path=config_file)
         setup_logging(config.log_level)
+        if os.environ.get("CLUBHUB_CONFIG_YAML", "").strip():
+            logging.info("Configuration loaded from CLUBHUB_CONFIG_YAML environment variable.")
+        else:
+            logging.info(f"Configuration loaded from {config_file}.")
     except Exception as e:
         print(f"Failed to load configuration: {e}", file=sys.stderr)
         sys.exit(1)

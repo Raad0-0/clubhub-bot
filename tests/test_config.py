@@ -431,3 +431,42 @@ async def test_send_welcome_greeting():
     assert kwargs["content"] == "<@12345>"
     assert "Welcome to Test Community" in kwargs["embed"].description
 
+
+
+# --- CLUBHUB_CONFIG_YAML (Render / git-deployed hosts) ---
+
+def test_env_config_yaml_takes_precedence_over_file(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("community:\n  name: From File\nroles:\n  support_roles: ['Support Team']\n")
+    monkeypatch.setenv(
+        "CLUBHUB_CONFIG_YAML",
+        "community:\n  name: From Env\nroles:\n  support_roles: ['Support']\n",
+    )
+    cfg = load_config(config_path=cfg_file)
+    assert cfg.community.name == "From Env"
+    assert cfg.roles.support_roles == ["Support"]
+
+
+def test_env_config_yaml_invalid_is_hard_error(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("community:\n  name: From File\n")
+    monkeypatch.setenv("CLUBHUB_CONFIG_YAML", "community: [unclosed\n  name: secret-ish-value")
+    with pytest.raises(ValueError, match="CLUBHUB_CONFIG_YAML contains invalid YAML") as exc:
+        load_config(config_path=cfg_file)
+    # Error must not echo config contents.
+    assert "secret-ish-value" not in str(exc.value)
+
+
+def test_env_config_yaml_non_mapping_is_hard_error(monkeypatch):
+    monkeypatch.setenv("CLUBHUB_CONFIG_YAML", "- just\n- a\n- list\n")
+    with pytest.raises(ValueError, match="must be a YAML mapping"):
+        load_config(config_path="nonexistent.yaml")
+
+
+def test_env_config_yaml_absent_or_empty_uses_file(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("community:\n  name: From File\n")
+    monkeypatch.delenv("CLUBHUB_CONFIG_YAML", raising=False)
+    assert load_config(config_path=cfg_file).community.name == "From File"
+    monkeypatch.setenv("CLUBHUB_CONFIG_YAML", "   \n")
+    assert load_config(config_path=cfg_file).community.name == "From File"

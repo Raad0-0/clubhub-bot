@@ -157,8 +157,10 @@ class TicketCategoryButton(ui.Button):
 
         # Check 1-ticket limit per Section 9.3
         assert interaction.guild is not None
-        has_ticket = await self.cog.db.has_active_or_pending_ticket(
-            interaction.guild.id, interaction.user.id
+        has_ticket = self.cog.config.tickets.one_ticket_per_member and (
+            await self.cog.db.has_active_or_pending_ticket(
+                interaction.guild.id, interaction.user.id
+            )
         )
         if has_ticket:
             await interaction.response.send_message(
@@ -218,8 +220,10 @@ class LegacyTicketEntryView(ui.View):
             return
 
         assert interaction.guild is not None
-        has_ticket = await self.cog.db.has_active_or_pending_ticket(
-            interaction.guild.id, interaction.user.id
+        has_ticket = self.cog.config.tickets.one_ticket_per_member and (
+            await self.cog.db.has_active_or_pending_ticket(
+                interaction.guild.id, interaction.user.id
+            )
         )
         if has_ticket:
             await interaction.response.send_message(

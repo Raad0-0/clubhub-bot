@@ -63,3 +63,7 @@ coverage.xml
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local server configuration (real roles/channels; keep config.example.yaml tracked)
+config.yaml
+.venv/

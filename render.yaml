@@ -8,11 +8,18 @@ services:
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      # Set these two in the Render dashboard (never commit real values):
       - key: DISCORD_TOKEN
         sync: false
-      - key: ENVIRONMENT
-        value: production
-      - key: PORT
-        value: 10000
+      # Full contents of your real config.yaml, pasted as one env var.
+      # Takes precedence over any config file; invalid YAML fails startup
+      # loudly instead of silently using config.example.yaml defaults.
+      - key: CLUBHUB_CONFIG_YAML
+        sync: false
+      # Optional keep-alive self-ping: set to this service's public URL
+      # + /health (e.g. https://clubhub-bot.onrender.com/health) after the
+      # first deploy, or use an external pinger instead. Off if unset.
+      - key: KEEPALIVE_URL
+        sync: false
       - key: PYTHONPATH
         value: src

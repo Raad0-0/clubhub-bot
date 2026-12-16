@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import datetime, timezone
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
@@ -32,6 +33,8 @@ class TicketCog(commands.Cog, name="Tickets"):
         self.db = bot.db
         self.sheets = bot.sheets
         self._accept_lock = asyncio.Lock()
+        interval = max(5, int(bot.config.tickets.cleanup.check_interval_seconds or 60))
+        self.cleanup_watchdog.change_interval(seconds=interval)
         self.cleanup_watchdog.start()
 
     def cog_unload(self) -> None:
@@ -80,6 +83,11 @@ class TicketCog(commands.Cog, name="Tickets"):
                 return True
         return False
 
+    def _is_sensitive(self, ticket: Dict[str, Any]) -> bool:
+        """Sensitive routing comes from category config, not a hardcoded key."""
+        cat_cfg = self.config.tickets.categories.get(ticket.get("category_key") or "")
+        return bool(cat_cfg and cat_cfg.is_sensitive)
+
     def _resolve_channel(
         self, guild: discord.Guild, channel_ref: Union[str, int]
     ) -> Optional[discord.TextChannel]:
@@ -125,8 +133,11 @@ class TicketCog(commands.Cog, name="Tickets"):
             await interaction.followup.send("Tickets can only be created in servers.", ephemeral=True)
             return
 
-        # Double check 1-ticket limit per Section 9.3
-        has_ticket = await self.db.has_active_or_pending_ticket(guild.id, interaction.user.id)
+        # Double check 1-ticket limit per Section 9.3 (DB unique index is
+        # the atomic backstop; this is just the friendly early message)
+        has_ticket = self.config.tickets.one_ticket_per_member and (
+            await self.db.has_active_or_pending_ticket(guild.id, interaction.user.id)
+        )
         if has_ticket:
             await interaction.followup.send(
                 "⚠️ You already have a pending or active request on this server.",
@@ -139,10 +150,6 @@ class TicketCog(commands.Cog, name="Tickets"):
             await interaction.followup.send("Selected category is invalid.", ephemeral=True)
             return
 
-        ticket_id = await self.db.get_next_ticket_id(
-            guild.id, prefix=self.config.tickets.ticket_category_prefix
-        )
-
         review_channel = self._resolve_channel(guild, cat_cfg.review_channel)
         if not review_channel:
             logger.error(
@@ -153,6 +160,10 @@ class TicketCog(commands.Cog, name="Tickets"):
                 ephemeral=True,
             )
             return
+
+        ticket_id = await self.db.get_next_ticket_id(
+            guild.id, prefix=self.config.tickets.ticket_category_prefix
+        )
 
         # Prepare review queue embed
         embed = discord.Embed(
@@ -185,27 +196,47 @@ class TicketCog(commands.Cog, name="Tickets"):
         # Mention the handling role (e.g. @Support or @HR) so they receive the request notification
         notify_pings = " ".join(r.mention for r in resolved_roles) if resolved_roles else ""
 
-        review_view = TicketReviewView(self, ticket_id)
-        review_msg = await review_channel.send(
-            content=notify_pings if notify_pings else None,
-            embed=embed,
-            view=review_view,
-        )
+        # Insert the row BEFORE posting the review card: the unique partial
+        # index arbitrates simultaneous submissions, and a failed insert can
+        # never leave an orphan card whose buttons find no record.
+        try:
+            await self.db.create_ticket(
+                ticket_id=ticket_id,
+                guild_id=guild.id,
+                requester_id=interaction.user.id,
+                requester_name=str(interaction.user),
+                category_key=category_key,
+                category_name=cat_cfg.display_name,
+                subject=subject,
+                description=description,
+                review_channel_id=review_channel.id,
+                handling_role_id=handling_role_id,
+            )
+        except sqlite3.IntegrityError:
+            await interaction.followup.send(
+                "⚠️ You already have a pending or active request on this server.",
+                ephemeral=True,
+            )
+            return
 
-        # Insert record into SQLite in 'pending_review' state
-        await self.db.create_ticket(
-            ticket_id=ticket_id,
-            guild_id=guild.id,
-            requester_id=interaction.user.id,
-            requester_name=str(interaction.user),
-            category_key=category_key,
-            category_name=cat_cfg.display_name,
-            subject=subject,
-            description=description,
-            review_channel_id=review_channel.id,
-            review_message_id=review_msg.id,
-            handling_role_id=handling_role_id,
-        )
+        review_view = TicketReviewView(self, ticket_id)
+        try:
+            review_msg = await review_channel.send(
+                content=notify_pings if notify_pings else None,
+                embed=embed,
+                view=review_view,
+            )
+        except Exception as e:
+            logger.error(f"Failed to post review card for {ticket_id}: {e}", exc_info=True)
+            await self.db.delete_ticket(ticket_id)
+            await interaction.followup.send(
+                "⚠️ Could not submit your request (staff review channel unreachable). "
+                "Please try again or notify an administrator.",
+                ephemeral=True,
+            )
+            return
+
+        await self.db.set_ticket_review_message(ticket_id, review_channel.id, review_msg.id)
 
         await interaction.followup.send(
             f"✅ **Your request has been submitted ({ticket_id})!**\n"
@@ -216,6 +247,14 @@ class TicketCog(commands.Cog, name="Tickets"):
     # =========================================================================
     # Staff Review: Acceptance & Decline (Section 9.4, 10)
     # =========================================================================
+
+    async def _rollback_created_channels(self, created: List[Any], ticket_id: str) -> None:
+        """Delete channels/category created by a failed accept, newest first."""
+        for channel in reversed(created):
+            try:
+                await channel.delete(reason=f"ClubHub ticket {ticket_id} accept rollback")
+            except Exception as e:
+                logger.warning(f"Rollback could not delete channel {channel.id}: {e}")
 
     async def handle_ticket_accept(self, interaction: discord.Interaction) -> None:
         """Staff acceptance handler provisioning category, text, and voice channels."""
@@ -331,6 +370,7 @@ class TicketCog(commands.Cog, name="Tickets"):
             # 2. Determine Parent Category (if existing category configured or category creation enabled)
             parent_category: Optional[discord.CategoryChannel] = None
             discord_category: Optional[discord.CategoryChannel] = None
+            created_channels: List[Any] = []
             
             if self.config.tickets.create_category:
                 try:
@@ -338,6 +378,7 @@ class TicketCog(commands.Cog, name="Tickets"):
                         name=ticket["ticket_id"], overwrites=overwrites, reason=f"ClubHub ticket {ticket['ticket_id']}"
                     )
                     parent_category = discord_category
+                    created_channels.append(discord_category)
                 except discord.Forbidden:
                     await interaction.followup.send(
                         "❌ **Discord 403 Forbidden:** The bot does not have permission to create categories. "
@@ -369,6 +410,7 @@ class TicketCog(commands.Cog, name="Tickets"):
                 )
             except discord.Forbidden as e:
                 logger.error(f"Missing permissions while creating text channel: {e}")
+                await self._rollback_created_channels(created_channels, ticket["ticket_id"])
                 await interaction.followup.send(
                     "❌ **Discord 403 Forbidden (Missing Permissions):** The bot was denied permission to create this channel.\n\n"
                     "👉 **How to fix:**\n"
@@ -379,6 +421,8 @@ class TicketCog(commands.Cog, name="Tickets"):
                 )
                 return
 
+            created_channels.append(text_channel)
+
             # 4. Support Voice channel
             voice_channel: Optional[discord.VoiceChannel] = None
             if self.config.tickets.create_voice_channel and parent_category:
@@ -388,6 +432,7 @@ class TicketCog(commands.Cog, name="Tickets"):
                         overwrites=overwrites,
                         reason=f"ClubHub ticket {ticket['ticket_id']}",
                     )
+                    created_channels.append(voice_channel)
                 except Exception as e:
                     logger.warning(f"Could not create voice channel: {e}")
 
@@ -408,11 +453,20 @@ class TicketCog(commands.Cog, name="Tickets"):
             )
 
             control_view = TicketControlView(self)
-            control_msg = await text_channel.send(
-                content=f"<@{ticket['requester_id']}> your ticket has been accepted by {interaction.user.mention}!",
-                embed=control_embed,
-                view=control_view,
-            )
+            try:
+                control_msg = await text_channel.send(
+                    content=f"<@{ticket['requester_id']}> your ticket has been accepted by {interaction.user.mention}!",
+                    embed=control_embed,
+                    view=control_view,
+                )
+            except Exception as e:
+                logger.error(f"Failed to post control message for {ticket['ticket_id']}: {e}", exc_info=True)
+                await self._rollback_created_channels(created_channels, ticket["ticket_id"])
+                await interaction.followup.send(
+                    "❌ Could not finish accepting this ticket; created channels were rolled back. Please try again.",
+                    ephemeral=True,
+                )
+                return
             try:
                 await control_msg.pin()
             except Exception:
@@ -422,18 +476,27 @@ class TicketCog(commands.Cog, name="Tickets"):
             discord_category_id = discord_category.id if discord_category else None
             discord_voice_channel_id = voice_channel.id if voice_channel else None
 
-            success = await self.db.accept_ticket_atomic(
-                ticket_id=ticket["ticket_id"],
-                accepted_by_id=interaction.user.id,
-                accepted_by_name=str(interaction.user),
-                discord_category_id=discord_category_id,
-                discord_text_channel_id=text_channel.id,
-                discord_voice_channel_id=discord_voice_channel_id,
-                control_message_id=control_msg.id,
-            )
+            try:
+                success = await self.db.accept_ticket_atomic(
+                    ticket_id=ticket["ticket_id"],
+                    accepted_by_id=interaction.user.id,
+                    accepted_by_name=str(interaction.user),
+                    discord_category_id=discord_category_id,
+                    discord_text_channel_id=text_channel.id,
+                    discord_voice_channel_id=discord_voice_channel_id,
+                    control_message_id=control_msg.id,
+                )
+            except Exception as e:
+                logger.error(f"DB transition failed for {ticket['ticket_id']}: {e}", exc_info=True)
+                success = False
 
             if not success:
                 logger.error(f"Race condition encountered during acceptance of {ticket['ticket_id']}")
+                await self._rollback_created_channels(created_channels, ticket["ticket_id"])
+                await interaction.followup.send(
+                    "⚠️ This request was already reviewed by someone else; created channels were rolled back.",
+                    ephemeral=True,
+                )
                 return
 
             # 7. Update Review Message in Queue
@@ -444,7 +507,10 @@ class TicketCog(commands.Cog, name="Tickets"):
                 value=f"✅ Accepted by {interaction.user.mention} -> {text_channel.mention}",
                 inline=False,
             )
-            await interaction.message.edit(embed=review_embed, view=None)
+            try:
+                await interaction.message.edit(embed=review_embed, view=None)
+            except Exception as e:
+                logger.warning(f"Could not update review message for {ticket['ticket_id']}: {e}")
 
             # 8. Notify Requester via DM
             if requester:
@@ -504,7 +570,18 @@ class TicketCog(commands.Cog, name="Tickets"):
         ticket["status"] = "declined"
         ticket["outcome_reason"] = reason
         ticket["closed_by_id"] = interaction.user.id
-        await self.sheets.record_ticket_event(ticket, is_sensitive=ticket.get("category_key") == "private_concern")
+        await self.sheets.record_ticket_event(ticket, is_sensitive=self._is_sensitive(ticket))
+
+        # Phase 5: short archive record for the declined request
+        # (non-blocking; sensitive goes to the HR archive only).
+        get_cog = getattr(self.bot, "get_cog", None)
+        support = get_cog("Support") if get_cog else None
+        if support is not None:
+            try:
+                fresh = await self.db.get_ticket(ticket_id) or ticket
+                await support.record_declined(guild, fresh, reason)
+            except Exception as e:
+                logger.warning(f"Declined archive record failed: {e}")
 
         await interaction.followup.send(f"Ticket {ticket_id} declined.", ephemeral=True)
 
@@ -517,76 +594,93 @@ class TicketCog(commands.Cog, name="Tickets"):
         ticket_id: str,
         closed_by_user: Optional[Union[discord.User, discord.Member]],
         reason: str,
-    ) -> None:
-        """Execute the exact 7-step cleanup sequence specified in Section 11.4."""
+    ) -> bool:
+        """Delete a ticket's channels, then mark it closed.
+
+        Returns True only when every linked channel is gone and the row is
+        'closed'. If any deletion fails the ticket stays 'closing' and the
+        watchdog retries on its next pass instead of orphaning a private
+        channel behind a 'closed' row.
+        """
         ticket = await self.db.get_ticket(ticket_id)
         if not ticket or ticket["status"] not in ("open", "closing"):
-            return
+            return False
 
-        closed_by_id = closed_by_user.id if closed_by_user else 0
+        closed_by_id = closed_by_user.id if closed_by_user else (ticket.get("closed_by_id") or 0)
         guild = self.bot.get_guild(ticket["guild_id"])
 
-        # 1. Mark the ticket as closing.
-        # 2. Save the outcome and closure reason.
         await self.db.mark_ticket_closing(ticket_id, closed_by_id, reason)
 
-        # 3. Delete the linked text channel (by stored ID).
-        if guild and ticket["discord_text_channel_id"]:
-            t_channel = guild.get_channel(ticket["discord_text_channel_id"])
-            if t_channel:
-                try:
-                    await t_channel.delete(reason=f"ClubHub ticket {ticket_id} cleanup: {reason}")
-                except Exception as e:
-                    logger.warning(f"Error deleting text channel {t_channel.id}: {e}")
+        if not guild:
+            logger.warning(
+                f"Ticket {ticket_id} closure deferred: guild {ticket['guild_id']} not available."
+            )
+            return False
 
-        # 4. Delete the linked voice channel (by stored ID).
-        if guild and ticket["discord_voice_channel_id"]:
-            v_channel = guild.get_channel(ticket["discord_voice_channel_id"])
-            if v_channel:
-                try:
-                    await v_channel.delete(reason=f"ClubHub ticket {ticket_id} cleanup: {reason}")
-                except Exception as e:
-                    logger.warning(f"Error deleting voice channel {v_channel.id}: {e}")
+        # Phase 5: capture the transcript BEFORE deleting channels.
+        # Stored in DB first; a capture failure never blocks closure.
+        get_cog = getattr(self.bot, "get_cog", None)
+        support = get_cog("Support") if get_cog else None
+        if support is not None:
+            try:
+                await support.capture_transcript(guild, ticket, reason)
+            except Exception as e:
+                logger.warning(f"Transcript capture hook failed: {e}")
 
-        # 5. Delete the ticket category (by stored ID).
-        if guild and ticket["discord_category_id"]:
-            cat = guild.get_channel(ticket["discord_category_id"])
-            if isinstance(cat, discord.CategoryChannel):
-                try:
-                    await cat.delete(reason=f"ClubHub ticket {ticket_id} cleanup: {reason}")
-                except Exception as e:
-                    logger.warning(f"Error deleting category {cat.id}: {e}")
+        # Delete text, then voice, then category (children before parent).
+        all_deleted = True
+        for channel_id in (
+            ticket["discord_text_channel_id"],
+            ticket["discord_voice_channel_id"],
+            ticket["discord_category_id"],
+        ):
+            if not channel_id:
+                continue
+            channel = guild.get_channel(channel_id)
+            if channel is None:
+                continue  # already gone (manual delete / previous retry)
+            try:
+                await channel.delete(reason=f"ClubHub ticket {ticket_id} cleanup: {reason}")
+            except discord.NotFound:
+                continue
+            except Exception as e:
+                all_deleted = False
+                logger.warning(
+                    f"Error deleting channel {channel_id} for ticket {ticket_id}: {e}; "
+                    "ticket stays 'closing' and will be retried."
+                )
 
-        # 6. Mark closure as complete.
-        # 7. Requester is now automatically unblocked since status is 'closed'.
+        if not all_deleted:
+            return False
+
         await self.db.mark_ticket_closed(ticket_id)
 
         # Log to bot log channel
-        if guild:
-            log_ch = self._resolve_channel(guild, self.config.channels.bot_log_channel)
-            if log_ch:
-                closer_str = closed_by_user.mention if closed_by_user else "System (Auto-cleanup)"
-                log_embed = discord.Embed(
-                    title=f"Ticket Closed: {ticket_id}",
-                    description=f"**Requester:** <@{ticket['requester_id']}>\n"
-                    f"**Closed By:** {closer_str}\n"
-                    f"**Reason:** {reason}",
-                    color=self.config.community.branding.color,
-                    timestamp=datetime.now(timezone.utc),
-                )
-                try:
-                    await log_ch.send(embed=log_embed)
-                except Exception:
-                    pass
+        log_ch = self._resolve_channel(guild, self.config.channels.bot_log_channel)
+        if log_ch:
+            closer_str = closed_by_user.mention if closed_by_user else "System (Auto-cleanup)"
+            log_embed = discord.Embed(
+                title=f"Ticket Closed: {ticket_id}",
+                description=f"**Requester:** <@{ticket['requester_id']}>\n"
+                f"**Closed By:** {closer_str}\n"
+                f"**Reason:** {reason}",
+                color=self.config.community.branding.color,
+                timestamp=datetime.now(timezone.utc),
+            )
+            try:
+                await log_ch.send(embed=log_embed)
+            except Exception:
+                pass
 
-        # DM Requester if closed by system
-        if guild and not closed_by_user:
+        # DM Requester if closed by system (not on watchdog retry of a
+        # human-initiated closure, where closed_by_id is already recorded)
+        if not closed_by_user and not ticket.get("closed_by_id"):
             requester = guild.get_member(ticket["requester_id"])
             if requester:
                 try:
                     dm_embed = discord.Embed(
                         title=f"Ticket Closed: {ticket_id}",
-                        description=f"Your ticket space was automatically closed due to inactivity.\n"
+                        description="Your ticket space was automatically closed due to inactivity.\n"
                         "You are now free to submit a new request whenever needed.",
                         color=self.config.community.branding.color,
                     )
@@ -599,8 +693,17 @@ class TicketCog(commands.Cog, name="Tickets"):
         ticket["outcome_reason"] = reason
         ticket["closed_by_id"] = closed_by_id
         await self.sheets.record_ticket_event(
-            ticket, is_sensitive=ticket.get("category_key") == "private_concern"
+            ticket, is_sensitive=self._is_sensitive(ticket)
         )
+
+        # Phase 5: post transcript to archive + DM satisfaction prompt.
+        if support is not None:
+            try:
+                fresh = await self.db.get_ticket(ticket_id) or ticket
+                await support.on_ticket_closed(guild, fresh)
+            except Exception as e:
+                logger.warning(f"Support closure hook failed: {e}")
+        return True
 
     # =========================================================================
     # Activity Detection Listeners (Section 11)
@@ -618,6 +721,15 @@ class TicketCog(commands.Cog, name="Tickets"):
         ticket = await self.db.get_ticket_by_text_channel(message.channel.id)
         if ticket and ticket["status"] == "open":
             await self.db.update_ticket_activity(ticket["ticket_id"])
+            # Phase 5 escalation/stats tracking: staff reply = authorized
+            # handler who is not the requester.
+            is_requester = message.author.id == ticket["requester_id"]
+            is_staff = (not is_requester) and self.is_user_authorized_for_ticket(
+                message.author, ticket)
+            if is_staff or is_requester:
+                await self.db.record_ticket_message(
+                    ticket["ticket_id"], is_staff=is_staff,
+                    is_requester=is_requester)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -649,24 +761,50 @@ class TicketCog(commands.Cog, name="Tickets"):
     async def cleanup_watchdog(self) -> None:
         """Periodic task that verifies tickets against the OR-based activity policy."""
         cleanup_cfg = self.config.tickets.cleanup
-        if not cleanup_cfg.enabled:
-            return
 
         active_tickets = await self.db.get_active_tickets()
         now = datetime.now(timezone.utc)
 
         for ticket in active_tickets:
             ticket_id = ticket["ticket_id"]
+
+            # Retry interrupted closures first (even if auto-cleanup is off:
+            # a human already asked for this ticket to close).
+            if ticket["status"] == "closing":
+                await self.execute_ticket_closure(
+                    ticket_id=ticket_id,
+                    closed_by_user=None,
+                    reason=ticket.get("outcome_reason") or "Closed",
+                )
+                continue
+
+            if not cleanup_cfg.enabled:
+                continue
+
             guild = self.bot.get_guild(ticket["guild_id"])
             if not guild:
                 continue
 
             text_ch = guild.get_channel(ticket["discord_text_channel_id"]) if ticket["discord_text_channel_id"] else None
             voice_ch = guild.get_channel(ticket["discord_voice_channel_id"]) if ticket["discord_voice_channel_id"] else None
+            category_ch = guild.get_channel(ticket["discord_category_id"]) if ticket["discord_category_id"] else None
 
-            # If both channels have been manually deleted, close out DB state
-            if not text_ch and not voice_ch:
+            # If all linked channels have been manually deleted, close out DB state
+            if not text_ch and not voice_ch and not category_ch:
                 await self.db.mark_ticket_closed(ticket_id)
+                # Phase 5: transcript is unrecoverable (channels gone);
+                # record that honestly, still prompt for satisfaction.
+                get_cog = getattr(self.bot, "get_cog", None)
+                support = get_cog("Support") if get_cog else None
+                if support is not None:
+                    try:
+                        fresh = await self.db.get_ticket(ticket_id) or ticket
+                        await support.capture_transcript(
+                            guild, fresh,
+                            "Closed (ticket channels deleted manually)")
+                        await support.on_ticket_closed(guild, fresh)
+                    except Exception as e:
+                        logger.warning(f"Support manual-close hook failed: {e}")
                 continue
 
             # Check VC occupancy (OR-condition: human in VC suspends automatic closure)
